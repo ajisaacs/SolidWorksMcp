@@ -67,6 +67,7 @@ The read tools take an optional `path` of an already-open document, else the act
 |------|---------|
 | `create_sheet_metal_part` | New part from a flat blank: rectangle (optional corner radius), circle or polygon outline; round holes; straight slots; sketched bends |
 | `create_formed_part` | New formed part from its profile in outside (or inside) dimensions: leg lengths to the virtual sharps, bend angle and turn direction between legs, and length; holes and slots placed on a leg. SolidWorks develops the flat |
+| `create_pan` | New pan: a rectangular base with a flange bent up on any of its four sides, made as one Base-Flange plus ONE Edge-Flange feature. Outside (or inside) length, width and flange height; a different height per side; rectangular, obround or tear relief |
 | `create_flange` | New flat ring/flange: OD, optional ID, holes or radial/tangential slots on a bolt circle |
 | `create_cone_flat` | New flat pattern (annular sector) for a cone frustum from large/small diameter and height (`inside`/`outside`/`mean` diameters, optional split into equal pieces) |
 | `create_drawing` | New `.SLDDRW` from the default drawing template: front/top/right/iso views plus a flat-pattern view with bend notes, at a standard scale that fits; optional model dimensions |
@@ -91,6 +92,17 @@ Tested on SolidWorks 2018:
 - A 45 degree angle develops to 3.9425.
 - The same 2 x 2 x 4 angle given in mm (`units: "mm"`, 50.8 x 50.8 x 101.6, 3.03784 thick, R 3.175) develops to 96.5475 mm, the same as 3.8011 in, and the part is saved with MMGS units.
 
+#### Pans
+
+`create_pan` makes the base as a flat Base-Flange rectangle sketched on the Front Plane: X runs along `length` and Y along `width`. It then makes one Edge-Flange feature on the base's edges, with every flange bent 90 degrees up from the same face. `left`/`right` are the X = 0 / X = length edges, and `bottom`/`top` are the Y = 0 / Y = width edges. `sides` picks the edges (default all four), and `heights` sets a height for one side, e.g. `{"left": 2}`; a side named in `heights` gets a flange even if `sides` leaves it out. By default every size is an outside dimension: length and width over the flanges, and height from the underside of the base. With `dimensionsTo: "inside"` each flange adds one thickness to the size across it and to its own height. The flanges are "material inside", so the base rectangle is the outside size and SolidWorks makes the corners. `relief` (`rectangular`, `obround` or `tear`) sets the edge flange's bend relief and the sheet metal's auto relief.
+
+Tested on SolidWorks 2018:
+- A 45.88 x 19.88 x 1.50 pan (0.12 thick, R 0.125, K 0.5) measures exactly 45.88 x 19.88 x 1.50 over its body's bounding box and develops to 48.4812 x 22.4812, the same flat as the pan built with four sketched bends. The tree is Base-Flange1 plus a single Edge-Flange1 with four EdgeBends.
+- The same pan given as inside dimensions (45.64 x 19.64 x 1.38) gives the same part.
+- A 20 x 10 pan with 1.0 flanges on left and right and a 2.0 flange on top develops to 21.6012 x 11.8006, the hand-calculated flat.
+- A 500 x 300 x 40 mm pan (3 thick, R 3) develops to 570.137 x 370.137 mm.
+- The relief type reads back from the feature as passed.
+
 #### Flat size
 
 `get_sheet_metal_info` and the create tools report the flat size from the cut list's Bounding-Box sketch when there is one. Otherwise they measure the flattened body in its own plane: SolidWorks lays the flat on the fixed face, which can sit at any angle in the model (on the 45 degree leg of an angle, for example). The measure takes the smaller of two rectangles: one along the largest face's longest straight edge, and one along the model axes when the flat lies in a model plane.
@@ -102,6 +114,11 @@ Tested on SolidWorks 2018:
 - In a sheet metal part new features go above Flat-Pattern, so "last feature in the tree" is the flat pattern. Take a new sketch from `SketchManager.ActiveSketch` while it is still active.
 - `SetBendState` doesn't flatten a part saved in the Sharps state. Unsuppressing the Flat-Pattern feature does.
 - `InsertSheetMetalBaseFlange2` takes an open profile too (formed part). Its ThickenDir flag says which side of the sketch the material goes, but which way that is depends on the sketch, so the tool makes it, checks for the far face of leg 0, and redoes it reversed if needed.
+- `InsertSheetMetalEdgeFlange2` returns null when the edge and sketch arrays are passed as plain `object[]`. Wrap each element in a `DispatchWrapper`. With wrapped arrays one call takes several edges, each with its own profile sketch, and makes one feature.
+- `ModelDoc2.InsertSketchForEdgeFlange(edge, angle, flip)` only makes an **empty** sketch on a plane through the edge at that angle. It is not left open: select it, call `EditSketch`, draw the profile (a rectangle from the edge out to the flange length), then close it.
+- The flange length is set by the profile sketch: the flange's outside reaches the top of the rectangle, measured from the face the selected edge lies on (here the inside of the base). So for an outside height measured from the underside, the rectangle rises height minus thickness.
+- Edge-flange position codes match `swFlangePositionTypes_e`, unlike the sketched bend's: `1` (material inside) keeps the flange's outside face flush with the base edge.
+- The base flange is thickened toward -Z from a Front Plane sketch, so its top face (the one the edges are taken from) is at Z = 0.
 - Drawings: SolidWorks auto-scales the sheet when the first view is placed, so set the scale afterwards. `Sheet.SetScale` does not stick on the shop template; `Sheet.SetProperties2` does.
 
 ## Build and publish

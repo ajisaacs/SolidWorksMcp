@@ -1,5 +1,6 @@
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swconst;
+using System.Runtime.InteropServices;
 using static SolidWorksMcp.SwUtil;
 
 namespace SolidWorksMcp;
@@ -133,6 +134,157 @@ public class PartBuilder
             try { sw.CloseDoc(model.GetTitle()); } catch { }
             throw;
         }
+    }
+
+    /// <summary>
+    /// Creates a pan in a new, unsaved document: a flat rectangular Base-Flange, then ONE Edge-Flange
+    /// feature on the chosen edges of its top face, all bent up (+Z). Sizes are outside dimensions in
+    /// meters: the base rectangle is the outside length x width (flanges are "material inside"), and
+    /// each height runs from the underside of the base. The caller saves it.
+    /// </summary>
+    public static ModelDoc2 BuildPan(SldWorks sw, PartOptions options, PanSpec pan, List<string> notes)
+    {
+        if (options.Thickness <= 0)
+            throw new ArgumentException("thickness must be > 0.");
+        if (pan.Length <= 0 || pan.Width <= 0)
+            throw new ArgumentException("length and width must be > 0.");
+        var flanges = pan.Flanges().ToList();
+        if (flanges.Count == 0)
+            throw new ArgumentException("A pan needs a flange on at least one side.");
+        double radius = options.BendRadius > 0 ? options.BendRadius : options.Thickness;
+        foreach (var (side, height) in flanges)
+        {
+            // The flat part of the flange starts at T + R above the underside.
+            if (height <= options.Thickness + radius)
+                throw new ArgumentException($"The {side} flange height must be more than thickness + bend radius.");
+        }
+
+        var model = NewPart(sw, options);
+        var builder = new PartBuilder(sw, model, notes, options.Unit);
+        try
+        {
+            builder.BaseFlange(options, new OutlineSpec { Shape = "rectangle", Width = pan.Length, Height = pan.Width },
+                null, Array.Empty<HoleSpec>(), Array.Empty<SlotSpec>(), pan.ReliefType);
+            builder.EdgeFlanges(options, pan, flanges, radius);
+            builder.ApplyProperties(options);
+            model.ForceRebuild3(false);
+            return model;
+        }
+        catch
+        {
+            try { sw.CloseDoc(model.GetTitle()); } catch { }
+            throw;
+        }
+    }
+
+    private void EdgeFlanges(PartOptions options, PanSpec pan, List<(string Side, double Height)> flanges, double radius)
+    {
+        // The base flange is sketched on the Front Plane and thickened toward -Z, so the face at the
+        // box's max Z is the pan's inside floor; its edges are where the flanges go up.
+        double topZ = BodyBox()[5];
+        double bottomZ = BodyBox()[2];
+        var body = FirstBody();
+
+        var edges = new List<Edge>();
+        var sketches = new List<Feature>();
+        foreach (var (side, height) in flanges)
+        {
+            var edge = FindTopEdge(body, side, pan, topZ)
+                ?? throw new InvalidOperationException($"Could not find the {side} edge of the base.");
+            edges.Add(edge);
+            sketches.Add(FlangeProfile(edge, side, height - (topZ - bottomZ)));
+        }
+
+        var cba = _model.FeatureManager.CreateCustomBendAllowance();
+        cba.Type = (int)swBendAllowanceTypes_e.swBendAllowanceKFactor;
+        cba.KFactor = options.KFactor;
+
+        // Edges and sketches must be passed as DispatchWrapper arrays: with plain object[] the call
+        // just returns null. Material inside keeps the flanges' outside faces flush with the base's
+        // edges, so the base rectangle is the outside size.
+        _model.ClearSelection2(true);
+        var feature = _model.FeatureManager.InsertSheetMetalEdgeFlange2(
+            edges.Select(e => new DispatchWrapper(e)).ToArray(),
+            sketches.Select(s => new DispatchWrapper(s)).ToArray(),
+            (int)swInsertEdgeFlangeOptions_e.swInsertEdgeFlangeUseReliefRatio,
+            Math.PI / 2, radius, (int)swFlangePositionTypes_e.swFlangePositionTypeMaterialInside, 0,
+            pan.ReliefType, 0.5, 0, 0, (int)swFlangeDimTypes_e.swFlangeDimTypeOuterVirtualSharp, cba);
+
+        if (feature == null)
+            throw new InvalidOperationException("SolidWorks could not make the edge flange. Check that the flanges are short enough for the base and the bend radius.");
+
+        var box = BodyBox();
+        double expectTop = flanges.Max(f => f.Height) + bottomZ;
+        if (Math.Abs(box[5] - expectTop) > 1e-6
+            || Math.Abs(box[3] - box[0] - pan.Length) > 1e-6 || Math.Abs(box[4] - box[1] - pan.Width) > 1e-6)
+            _notes.Add($"The formed pan measures {Show(box[3] - box[0])} x {Show(box[4] - box[1])} x {Show(box[5] - box[2])} over its bounding box; check it.");
+    }
+
+    /// <summary>
+    /// The edge flange's profile: a rectangle on the flange plane from the edge up <paramref name="rise"/>.
+    /// InsertSketchForEdgeFlange only makes an empty sketch on a plane through the edge; open it and draw.
+    /// </summary>
+    private Feature FlangeProfile(Edge edge, string side, double rise)
+    {
+        var sketch = _model.InsertSketchForEdgeFlange(edge, Math.PI / 2, false) as Feature
+            ?? throw new InvalidOperationException($"Could not make the {side} flange's profile sketch.");
+
+        _model.ClearSelection2(true);
+        sketch.Select2(false, 0);
+        _model.EditSketch();
+        if (_model.SketchManager.ActiveSketch == null)
+            throw new InvalidOperationException($"Could not open the {side} flange's profile sketch.");
+
+        var cp = (CurveParamData)edge.GetCurveParams3();
+        var a = (double[])cp.StartPoint;
+        var b = (double[])cp.EndPoint;
+        var (ax, ay) = ToSketch(a[0], a[1], a[2]);
+        var (bx, by) = ToSketch(b[0], b[1], b[2]);
+        var (ux, uy) = ToSketch(a[0], a[1], a[2] + rise);
+        double dx = ux - ax, dy = uy - ay;
+
+        var sm = _model.SketchManager;
+        sm.AddToDB = true;
+        try
+        {
+            sm.CreateLine(ax, ay, 0, bx, by, 0);
+            sm.CreateLine(bx, by, 0, bx + dx, by + dy, 0);
+            sm.CreateLine(bx + dx, by + dy, 0, ax + dx, ay + dy, 0);
+            sm.CreateLine(ax + dx, ay + dy, 0, ax, ay, 0);
+        }
+        finally
+        {
+            sm.AddToDB = false;
+        }
+        sm.InsertSketch(true);
+        return sketch;
+    }
+
+    private Body2 FirstBody() =>
+        _model is PartDoc part && part.GetBodies2((int)swBodyType_e.swSolidBody, true) is object[] bodies
+            && bodies.FirstOrDefault() is Body2 body
+            ? body : throw new InvalidOperationException("The part has no solid body.");
+
+    /// <summary>The straight edge of the base's top face along one side of the length x width rectangle.</summary>
+    private static Edge? FindTopEdge(Body2 body, string side, PanSpec pan, double topZ)
+    {
+        const double tol = 1e-7;
+        foreach (Edge e in (object[])body.GetEdges())
+        {
+            if (e.GetCurveParams3() is not CurveParamData cp) continue;
+            var s = (double[])cp.StartPoint; var t = (double[])cp.EndPoint;
+            if (Math.Abs(s[2] - topZ) > tol || Math.Abs(t[2] - topZ) > tol) continue;
+            bool match = side switch
+            {
+                "left" => Math.Abs(s[0]) < tol && Math.Abs(t[0]) < tol,
+                "right" => Math.Abs(s[0] - pan.Length) < tol && Math.Abs(t[0] - pan.Length) < tol,
+                "bottom" => Math.Abs(s[1]) < tol && Math.Abs(t[1]) < tol,
+                "top" => Math.Abs(s[1] - pan.Width) < tol && Math.Abs(t[1] - pan.Width) < tol,
+                _ => false
+            };
+            if (match) return e;
+        }
+        return null;
     }
 
     /// <summary>Profile polyline in meters on the Front Plane: Points[i]..Points[i+1] is leg i.</summary>
@@ -349,7 +501,8 @@ public class PartBuilder
     }
 
     private void BaseFlange(PartOptions options, OutlineSpec? outline, SectorSpec? sector,
-        IReadOnlyList<HoleSpec> holes, IReadOnlyList<SlotSpec> slots)
+        IReadOnlyList<HoleSpec> holes, IReadOnlyList<SlotSpec> slots,
+        int reliefType = (int)swSheetMetalReliefTypes_e.swSheetMetalReliefRectangular)
     {
         var front = FirstPlane() ?? throw new InvalidOperationException("The part template has no reference plane to sketch on.");
         _model.ClearSelection2(true);
@@ -393,7 +546,7 @@ public class PartBuilder
         var feature = fm.InsertSheetMetalBaseFlange2(
             options.Thickness, false, options.BendRadius > 0 ? options.BendRadius : options.Thickness,
             0, 0, false, 0, 0, 0, cba,
-            false, (int)swSheetMetalReliefTypes_e.swSheetMetalReliefRectangular, 0, 0, 0.5, true,
+            false, reliefType, 0, 0, 0.5, true,
             false, false, false);
 
         if (feature == null)

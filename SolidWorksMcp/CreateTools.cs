@@ -240,6 +240,102 @@ public class CreateTools
             (holes ?? new()).ToMeters(unit), (slots ?? new()).ToMeters(unit), notes), null);
     }
 
+    [McpServerTool(Name = "create_pan"), Description(
+        "Creates a NEW sheet metal pan (.SLDPRT): a rectangular base with a flange bent up on each chosen side, made the way you " +
+        "would in SolidWorks: a flat Base-Flange rectangle plus ONE Edge-Flange feature on all the flanged edges, with SolidWorks' own " +
+        "corners and bend relief. Sizes are OUTSIDE dimensions by default: length x width over the flanges, and flange height from the " +
+        "underside of the base. SolidWorks develops the flat from thickness, bend radius and K-factor. E.g. a 24 x 12 x 1.5 pan: " +
+        "length 24, width 12, height 1.5. `sides` picks which edges get a flange (default all four); `heights` sets a different height " +
+        "for a side. Saved to `path` (never overwrites). Returns the flat size.")]
+    public async Task<CreatePartResult> CreatePan(
+        [Description("Full path for the new .SLDPRT. Must not exist yet.")] string path,
+        [Description("Material thickness.")] double thickness,
+        [Description("Length along X (the left and right flanges are its ends).")] double length,
+        [Description("Width along Y (the bottom and top flanges are its ends).")] double width,
+        [Description("Flange height for every flanged side, unless `heights` overrides a side.")] double height,
+        [Description("Sides that get a flange: any of \"left\", \"right\", \"bottom\", \"top\". Default all four.")] List<string>? sides = null,
+        [Description("Height per side, e.g. {\"left\": 2, \"right\": 2}; overrides `height` for those sides.")] Dictionary<string, double>? heights = null,
+        [Description("\"outside\" (default) or \"inside\": whether length, width and heights measure the outside or the inside of the pan.")] string dimensionsTo = "outside",
+        [Description("Inside bend radius. Default = thickness.")] double? bendRadius = null,
+        [Description("K-factor. Default 0.5.")] double kFactor = 0.5,
+        [Description("Bend relief where a flange ends at a corner: \"rectangular\" (default), \"obround\" (round) or \"tear\".")] string relief = "rectangular",
+        string? material = null,
+        string? description = null,
+        Dictionary<string, string>? properties = null,
+        bool keepOpen = false,
+        string? template = null,
+        [Description("Length unit for every length in and out: " + LengthUnit.Choices + ". When given, the new part's document units are set to it too.")] string? units = null)
+    {
+        if (!TryUnit(units, out var unit, out var error)) return error;
+        var options = Options(unit, thickness, bendRadius, kFactor, material, description, properties, keepOpen, template);
+        var geometry = new Dictionary<string, double>();
+
+        PanSpec pan;
+        try
+        {
+            pan = Pan(length, width, height, thickness, sides, heights, dimensionsTo, relief);
+        }
+        catch (ArgumentException ex)
+        {
+            return new CreatePartResult { Success = false, Error = ex.Message };
+        }
+
+        // Report the outside sizes the pan was built to, in the caller's units.
+        geometry["outsideLength"] = unit.Round(pan.Length);
+        geometry["outsideWidth"] = unit.Round(pan.Width);
+        foreach (var (side, h) in pan.Flanges())
+            geometry[side + "Height"] = unit.Round(h);
+
+        var meters = new PanSpec
+        {
+            Length = unit.ToMeters(pan.Length),
+            Width = unit.ToMeters(pan.Width),
+            Heights = pan.Heights.ToDictionary(kv => kv.Key, kv => unit.ToMeters(kv.Value)),
+            ReliefType = pan.ReliefType
+        };
+        return await CreateAsync(path, options, unit, units, (sw, notes) => PartBuilder.BuildPan(sw, options, meters, notes), geometry);
+    }
+
+    /// <summary>The pan in the caller's units, converted to outside dimensions.</summary>
+    private static PanSpec Pan(double length, double width, double height, double thickness, List<string>? sides,
+        Dictionary<string, double>? heights, string dimensionsTo, string relief)
+    {
+        var to = dimensionsTo?.Trim().ToLowerInvariant();
+        if (to != "outside" && to != "inside")
+            throw new ArgumentException("dimensionsTo must be \"outside\" or \"inside\".");
+
+        var chosen = (sides ?? PanSpec.Sides.ToList()).Select(s => s.Trim().ToLowerInvariant()).Distinct().ToList();
+        var overrides = (heights ?? new()).ToDictionary(kv => kv.Key.Trim().ToLowerInvariant(), kv => kv.Value);
+        foreach (var s in chosen.Concat(overrides.Keys))
+            if (!PanSpec.Sides.Contains(s))
+                throw new ArgumentException($"Unknown side \"{s}\": use left, right, bottom or top.");
+        foreach (var s in overrides.Keys)
+            if (!chosen.Contains(s))
+                chosen.Add(s);
+        if (chosen.Count == 0)
+            throw new ArgumentException("sides is empty: a pan needs a flange on at least one side.");
+
+        int reliefType = relief?.Trim().ToLowerInvariant() switch
+        {
+            "rectangular" or "rectangle" or null or "" => (int)swSheetMetalReliefTypes_e.swSheetMetalReliefRectangular,
+            "obround" or "round" => (int)swSheetMetalReliefTypes_e.swSheetMetalReliefObround,
+            "tear" => (int)swSheetMetalReliefTypes_e.swSheetMetalReliefTear,
+            _ => throw new ArgumentException("relief must be rectangular, obround or tear.")
+        };
+
+        // Inside dimensions: each flange adds a thickness to the size across it and to its own height.
+        double grow = to == "inside" ? thickness : 0;
+        var pan = new PanSpec
+        {
+            Length = length + grow * chosen.Count(s => s is "left" or "right"),
+            Width = width + grow * chosen.Count(s => s is "bottom" or "top"),
+            ReliefType = reliefType
+        };
+        foreach (var s in chosen)
+            pan.Heights[s] = (overrides.TryGetValue(s, out var h) ? h : height) + grow;
+        return pan;
+    }
+
     private static bool TryUnit(string? units, out LengthUnit unit, out CreatePartResult error)
     {
         try

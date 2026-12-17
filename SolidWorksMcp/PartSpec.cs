@@ -83,6 +83,25 @@ public class PartOptions
     public bool KeepOpen { get; set; }
 }
 
+/// <summary>
+/// A pan for the builder, in meters: outside length (X) x width (Y), and the outside height of the
+/// flange on each side, from the underside of the base. A null height = no flange on that side.
+/// "left"/"right" are the X = 0 / X = length edges, "bottom"/"top" the Y = 0 / Y = width edges.
+/// </summary>
+public class PanSpec
+{
+    public static readonly string[] Sides = { "left", "right", "bottom", "top" };
+
+    public double Length { get; set; }
+    public double Width { get; set; }
+    public Dictionary<string, double> Heights { get; set; } = new();
+    /// <summary>swSheetMetalReliefTypes_e: bend relief of the edge flange and auto relief of the base.</summary>
+    public int ReliefType { get; set; } = 1;
+
+    public IEnumerable<(string Side, double Height)> Flanges() =>
+        Sides.Where(Heights.ContainsKey).Select(s => (s, Heights[s]));
+}
+
 // Inputs for create_formed_part: a formed profile (outside dimensions) extruded to a length.
 
 public class FormedBendSpec
