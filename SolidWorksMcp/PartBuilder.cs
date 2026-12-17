@@ -47,6 +47,7 @@ public class PartBuilder
 
         var model = NewPart(sw, options);
         var builder = new PartBuilder(sw, model, notes, options.Unit);
+        using var noPrompt = new NoDimensionPrompt(sw);
         try
         {
             builder.BaseFlange(options, outline, sector, holes, slots);
@@ -60,6 +61,7 @@ public class PartBuilder
 
             builder.ApplyProperties(options);
             model.ForceRebuild3(false);
+            builder.CheckSketches();
             return model;
         }
         catch
@@ -113,6 +115,7 @@ public class PartBuilder
 
         var model = NewPart(sw, options);
         var builder = new PartBuilder(sw, model, notes, options.Unit);
+        using var noPrompt = new NoDimensionPrompt(sw);
         try
         {
             builder.FormedBaseFlange(options, profile, length, dimensionsOutside);
@@ -127,6 +130,7 @@ public class PartBuilder
 
             builder.ApplyProperties(options);
             model.ForceRebuild3(false);
+            builder.CheckSketches();
             return model;
         }
         catch
@@ -161,6 +165,7 @@ public class PartBuilder
 
         var model = NewPart(sw, options);
         var builder = new PartBuilder(sw, model, notes, options.Unit);
+        using var noPrompt = new NoDimensionPrompt(sw);
         try
         {
             builder.BaseFlange(options, new OutlineSpec { Shape = "rectangle", Width = pan.Length, Height = pan.Width },
@@ -168,6 +173,7 @@ public class PartBuilder
             builder.EdgeFlanges(options, pan, flanges, radius);
             builder.ApplyProperties(options);
             model.ForceRebuild3(false);
+            builder.CheckSketches();
             return model;
         }
         catch
@@ -247,10 +253,22 @@ public class PartBuilder
         sm.AddToDB = true;
         try
         {
-            sm.CreateLine(ax, ay, 0, bx, by, 0);
-            sm.CreateLine(bx, by, 0, bx + dx, by + dy, 0);
-            sm.CreateLine(bx + dx, by + dy, 0, ax + dx, ay + dy, 0);
-            sm.CreateLine(ax + dx, ay + dy, 0, ax, ay, 0);
+            var bottom = sm.CreateLine(ax, ay, 0, bx, by, 0);
+            var side1 = sm.CreateLine(bx, by, 0, bx + dx, by + dy, 0);
+            var top = sm.CreateLine(bx + dx, by + dy, 0, ax + dx, ay + dy, 0);
+            var side2 = sm.CreateLine(ax + dx, ay + dy, 0, ax, ay, 0);
+
+            // The bottom line ends on the edge's two vertices, the sides are square to it, the top
+            // parallel, and one side has the height: the profile follows the edge if the base changes.
+            var def = new SketchDefiner(_sw, _model, $"The {side} flange's profile sketch");
+            var bl = (SketchLine)bottom;
+            def.Relate("sgCOINCIDENT", (SketchPoint)bl.GetStartPoint2(), VertexAt(edge, a));
+            def.Relate("sgCOINCIDENT", (SketchPoint)bl.GetEndPoint2(), VertexAt(edge, b));
+            def.Relate("sgPERPENDICULAR", side1, bottom);
+            def.Relate("sgPERPENDICULAR", side2, bottom);
+            def.Relate("sgPARALLEL", top, bottom);
+            def.Dim(bx + dx / 2 + (bx - ax) * 0.05, by + dy / 2 + (by - ay) * 0.05, side1);
+            def.Check(_notes);
         }
         finally
         {
@@ -258,6 +276,18 @@ public class PartBuilder
         }
         sm.InsertSketch(true);
         return sketch;
+    }
+
+    /// <summary>The edge's vertex at model point <paramref name="p"/>.</summary>
+    private static Entity VertexAt(Edge edge, double[] p)
+    {
+        foreach (var v in new[] { edge.GetStartVertex(), edge.GetEndVertex() })
+        {
+            if (v is Vertex vertex && vertex.GetPoint() is double[] q
+                && Math.Abs(q[0] - p[0]) < 1e-7 && Math.Abs(q[1] - p[1]) < 1e-7 && Math.Abs(q[2] - p[2]) < 1e-7)
+                return (Entity)vertex;
+        }
+        throw new InvalidOperationException("Could not find the flange edge's end to fix its profile to.");
     }
 
     private Body2 FirstBody() =>
@@ -317,6 +347,40 @@ public class PartBuilder
 
     private double _zSign = 1;
 
+    /// <summary>The formed part's profile sketch: its legs and corners are what leg holes are dimensioned from.</summary>
+    private Sketch? _profileSketch;
+
+    /// <summary>The profile sketch's line for a leg, found by its end points.</summary>
+    private SketchLine ProfileLine(Profile profile, int leg)
+    {
+        var a = profile.Points[leg]; var b = profile.Points[leg + 1];
+        foreach (SketchSegment seg in (object[])_profileSketch!.GetSketchSegments())
+        {
+            if (seg is not SketchLine line) continue;
+            var s = (SketchPoint)line.GetStartPoint2(); var e = (SketchPoint)line.GetEndPoint2();
+            if (Math.Abs(s.X - a.X) < 1e-9 && Math.Abs(s.Y - a.Y) < 1e-9 && Math.Abs(e.X - b.X) < 1e-9 && Math.Abs(e.Y - b.Y) < 1e-9)
+                return line;
+        }
+        throw new InvalidOperationException($"Leg {leg}: could not find its line in the profile sketch.");
+    }
+
+    /// <summary>The straight body edge on the dimensioned face of a leg at the far end of the part (z = +/-length).</summary>
+    private Edge FarEdge(Profile profile, int leg, double length)
+    {
+        const double tol = 1e-7;
+        var a = profile.Points[leg];
+        var u = profile.Dir(leg);
+        double z = _zSign * length;
+        bool OnLeg(double[] p) => Math.Abs(p[2] - z) < tol && Math.Abs((p[0] - a.X) * u.Y - (p[1] - a.Y) * u.X) < tol;
+        foreach (Edge e in (object[])FirstBody().GetEdges())
+        {
+            if (e.GetCurveParams3() is not CurveParamData cp) continue;
+            if (OnLeg((double[])cp.StartPoint) && OnLeg((double[])cp.EndPoint))
+                return e;
+        }
+        throw new InvalidOperationException($"Leg {leg}: could not find its far edge to dimension holes from.");
+    }
+
     private void FormedBaseFlange(PartOptions options, Profile profile, double length, bool dimensionsOutside)
     {
         var front = FirstPlane() ?? throw new InvalidOperationException("The part template has no reference plane to sketch on.");
@@ -328,17 +392,22 @@ public class PartBuilder
         sm.AddToDB = true;
         try
         {
+            var legs = new List<SketchSegment>();
             for (int i = 0; i + 1 < profile.Points.Count; i++)
             {
                 var a = profile.Points[i]; var b = profile.Points[i + 1];
-                sm.CreateLine(a.X, a.Y, 0, b.X, b.Y, 0);
+                legs.Add(sm.CreateLine(a.X, a.Y, 0, b.X, b.Y, 0));
             }
+            var def = new SketchDefiner(_sw, _model, "The profile sketch");
+            def.Profile(legs);
+            def.Check(_notes);
         }
         finally
         {
             sm.AddToDB = false;
         }
 
+        _profileSketch = sm.ActiveSketch;
         var sketch = sm.ActiveSketch as Feature
             ?? throw new InvalidOperationException("The profile sketch was not created.");
         sm.InsertSketch(true);
@@ -436,19 +505,39 @@ public class PartBuilder
         sm.AddToDB = true;
         try
         {
+            // Positions are from the leg's start corner (the virtual sharp) along the leg, and from the
+            // front edge across it. The profile line is that edge; a construction line square to it from
+            // the corner to the far edge is the reference for "along".
+            var profileLine = ProfileLine(profile, leg);
+            var corner = (SketchPoint)profileLine.GetStartPoint2();
+            var m0 = ToSketch(start.X, start.Y, 0);
+            var m1 = ToSketch(start.X, start.Y, _zSign * length);
+            var square = sm.CreateLine(m0.X, m0.Y, 0, m1.X, m1.Y, 0);
+            square.ConstructionGeometry = true;
+
+            var def = new SketchDefiner(_sw, _model, $"Leg {leg}'s hole sketch");
+            def.Relate("sgCOINCIDENT", (SketchPoint)((SketchLine)square).GetStartPoint2(), corner);
+            def.Relate("sgPERPENDICULAR", square, profileLine);
+            def.Relate("sgCOINCIDENT", (SketchPoint)((SketchLine)square).GetEndPoint2(), (Entity)FarEdge(profile, leg, length));
+
             foreach (var h in holes)
             {
                 if (h.Diameter <= 0) throw new ArgumentException($"Leg {leg} hole at ({Show(h.X)}, {Show(h.Y)}) needs a diameter > 0.");
                 var m = Model(h.X, h.Y);
                 var c = ToSketch(m.X, m.Y, m.Z);
-                sm.CreateCircleByRadius(c.X, c.Y, 0, h.Diameter / 2);
+                var center = def.Circle(sm.CreateCircleByRadius(c.X, c.Y, 0, h.Diameter / 2), position: false);
+                def.Locate(center, profileLine, h.Y, square, h.X);
             }
             foreach (var s in slots)
             {
-                var m1 = Model(s.X1, s.Y1); var m2 = Model(s.X2, s.Y2);
-                var c1 = ToSketch(m1.X, m1.Y, m1.Z); var c2 = ToSketch(m2.X, m2.Y, m2.Z);
-                DrawSlot(new SlotSpec { X1 = c1.X, Y1 = c1.Y, X2 = c2.X, Y2 = c2.Y, Width = s.Width });
+                var p1 = Model(s.X1, s.Y1); var p2 = Model(s.X2, s.Y2);
+                var c1 = ToSketch(p1.X, p1.Y, p1.Z); var c2 = ToSketch(p2.X, p2.Y, p2.Z);
+                var (k1, k2) = DrawSlot(new SlotSpec { X1 = c1.X, Y1 = c1.Y, X2 = c2.X, Y2 = c2.Y, Width = s.Width }, def, position: false);
+                def.Locate(k1, profileLine, s.Y1, square, s.X1);
+                if (!ReferenceEquals(k1, k2))
+                    def.Locate(k2, profileLine, s.Y2, square, s.X2);
             }
+            def.Check(_notes);
         }
         finally
         {
@@ -513,22 +602,23 @@ public class PartBuilder
         sm.AddToDB = true; // no snapping/inferencing: entities go exactly where asked
         try
         {
-            if (sector != null)
-                DrawSector(sector);
-            else if (outline != null)
-                DrawOutline(outline);
-            else
-                throw new ArgumentException("An outline is required.");
+            Action<SketchDefiner> defineOutline = sector != null ? DrawSector(sector)
+                : outline != null ? DrawOutline(outline)
+                : throw new ArgumentException("An outline is required.");
 
+            var def = new SketchDefiner(_sw, _model, "The base flange sketch");
+            defineOutline(def);
             foreach (var h in holes)
             {
                 if (h.Diameter <= 0)
                     throw new ArgumentException($"Hole at ({Show(h.X)}, {Show(h.Y)}) needs a diameter > 0.");
-                sm.CreateCircleByRadius(h.X, h.Y, 0, h.Diameter / 2);
+                def.Circle(sm.CreateCircleByRadius(h.X, h.Y, 0, h.Diameter / 2));
             }
 
             foreach (var s in slots)
-                DrawSlot(s);
+                DrawSlot(s, def);
+
+            def.Check(_notes);
         }
         finally
         {
@@ -570,8 +660,11 @@ public class PartBuilder
         {
             var (x1, y1) = ToSketch(bend.X1, bend.Y1, topZ);
             var (x2, y2) = ToSketch(bend.X2, bend.Y2, topZ);
-            if (sm.CreateLine(x1, y1, 0, x2, y2, 0) == null)
-                throw new InvalidOperationException($"Bend {index}: could not draw the bend line.");
+            var line = sm.CreateLine(x1, y1, 0, x2, y2, 0)
+                ?? throw new InvalidOperationException($"Bend {index}: could not draw the bend line.");
+            var def = new SketchDefiner(_sw, _model, $"Bend {index}'s bend line sketch");
+            def.FixPoints(new[] { line });
+            def.Check(_notes);
         }
         finally
         {
@@ -628,6 +721,31 @@ public class PartBuilder
     /// </summary>
     private const short BendCenterLine = 0;
 
+    /// <summary>
+    /// After the rebuild, notes any sketch in the part that is not fully defined. Each sketch was
+    /// checked as it was drawn; this catches a feature changing one afterwards.
+    /// </summary>
+    private void CheckSketches()
+    {
+        var seen = new HashSet<string>();
+        void Visit(Feature f)
+        {
+            if (f.GetTypeName2() == "ProfileFeature" && f.GetSpecificFeature2() is Sketch sketch && seen.Add(f.Name))
+            {
+                var status = (swConstrainedStatus_e)sketch.GetConstrainedStatus();
+                if (status != swConstrainedStatus_e.swFullyConstrained)
+                    _notes.Add($"Sketch {f.Name} is {SketchDefiner.Describe(status)} after the rebuild; check it.");
+            }
+        }
+        for (var f = _model.FirstFeature() as Feature; f != null; f = f.GetNextFeature() as Feature)
+        {
+            if (f.GetTypeName2() == "FlatPattern") continue; // its sketches are SolidWorks' own
+            Visit(f);
+            for (var sub = f.GetFirstSubFeature() as Feature; sub != null; sub = sub.GetNextSubFeature() as Feature)
+                Visit(sub);
+        }
+    }
+
     private void ApplyProperties(PartOptions options)
     {
         if (!string.IsNullOrWhiteSpace(options.Material) && _model is PartDoc part)
@@ -660,59 +778,71 @@ public class PartBuilder
 
     #region Sketch geometry
 
-    private void DrawOutline(OutlineSpec o)
+    /// <summary>Draws the outline; returns the step that defines it.</summary>
+    private Action<SketchDefiner> DrawOutline(OutlineSpec o)
     {
         var sm = _model.SketchManager;
         switch (o.Shape?.Trim().ToLowerInvariant())
         {
             case "circle":
                 if (o.Diameter <= 0) throw new ArgumentException("A circle outline needs a diameter > 0.");
-                sm.CreateCircleByRadius(0, 0, 0, o.Diameter / 2);
-                break;
+                var circle = sm.CreateCircleByRadius(0, 0, 0, o.Diameter / 2);
+                return def => def.Circle(circle);
 
             case "polygon":
                 if (o.Points == null || o.Points.Count < 3) throw new ArgumentException("A polygon outline needs at least 3 points.");
+                var lines = new List<SketchSegment>();
                 for (int i = 0; i < o.Points.Count; i++)
                 {
                     var a = o.Points[i];
                     var b = o.Points[(i + 1) % o.Points.Count];
-                    sm.CreateLine(a[0], a[1], 0, b[0], b[1], 0);
+                    lines.Add(sm.CreateLine(a[0], a[1], 0, b[0], b[1], 0));
                 }
-                break;
+                return def => def.FixPoints(lines);
 
             default:
                 if (o.Width <= 0 || o.Height <= 0) throw new ArgumentException("A rectangle outline needs width and height > 0.");
-                DrawRoundedRect(o.Width, o.Height, Math.Max(0, o.CornerRadius));
-                break;
+                return DrawRoundedRect(o.Width, o.Height, Math.Max(0, o.CornerRadius));
         }
     }
 
-    private void DrawRoundedRect(double w, double h, double r)
+    private Action<SketchDefiner> DrawRoundedRect(double w, double h, double r)
     {
         var sm = _model.SketchManager;
         if (r <= 0)
         {
-            sm.CreateLine(0, 0, 0, w, 0, 0);
-            sm.CreateLine(w, 0, 0, w, h, 0);
-            sm.CreateLine(w, h, 0, 0, h, 0);
-            sm.CreateLine(0, h, 0, 0, 0, 0);
-            return;
+            var lines = new[]
+            {
+                sm.CreateLine(0, 0, 0, w, 0, 0),
+                sm.CreateLine(w, 0, 0, w, h, 0),
+                sm.CreateLine(w, h, 0, 0, h, 0),
+                sm.CreateLine(0, h, 0, 0, 0, 0)
+            };
+            return def => def.FixPoints(lines);
         }
 
         if (2 * r > Math.Min(w, h)) throw new ArgumentException("cornerRadius is more than half the rectangle's width or height.");
 
         // Counterclockwise from the bottom edge.
-        sm.CreateLine(r, 0, 0, w - r, 0, 0);
-        sm.CreateArc(w - r, r, 0, w - r, 0, 0, w, r, 0, 1);
-        sm.CreateLine(w, r, 0, w, h - r, 0);
-        sm.CreateArc(w - r, h - r, 0, w, h - r, 0, w - r, h, 0, 1);
-        sm.CreateLine(w - r, h, 0, r, h, 0);
-        sm.CreateArc(r, h - r, 0, r, h, 0, 0, h - r, 0, 1);
-        sm.CreateLine(0, h - r, 0, 0, r, 0);
-        sm.CreateArc(r, r, 0, 0, r, 0, r, 0, 0, 1);
+        var loop = new[]
+        {
+            sm.CreateLine(r, 0, 0, w - r, 0, 0),
+            sm.CreateArc(w - r, r, 0, w - r, 0, 0, w, r, 0, 1),
+            sm.CreateLine(w, r, 0, w, h - r, 0),
+            sm.CreateArc(w - r, h - r, 0, w, h - r, 0, w - r, h, 0, 1),
+            sm.CreateLine(w - r, h, 0, r, h, 0),
+            sm.CreateArc(r, h - r, 0, r, h, 0, 0, h - r, 0, 1),
+            sm.CreateLine(0, h - r, 0, 0, r, 0),
+            sm.CreateArc(r, r, 0, 0, r, 0, r, 0, 0, 1)
+        };
+        return def => def.RoundedRect(loop);
     }
 
-    private void DrawSlot(SlotSpec s)
+    /// <summary>
+    /// Draws a slot and defines its shape with <paramref name="def"/>. Its centers are dimensioned from
+    /// the origin unless <paramref name="position"/> is false; returns the two centers.
+    /// </summary>
+    private (SketchPoint C1, SketchPoint C2) DrawSlot(SlotSpec s, SketchDefiner def, bool position = true)
     {
         double dx = s.X2 - s.X1, dy = s.Y2 - s.Y1;
         double len = Math.Sqrt(dx * dx + dy * dy);
@@ -722,8 +852,8 @@ public class PartBuilder
         var sm = _model.SketchManager;
         if (len < 1e-9)
         {
-            sm.CreateCircleByRadius(s.X1, s.Y1, 0, r);
-            return;
+            var c = def.Circle(sm.CreateCircleByRadius(s.X1, s.Y1, 0, r), position);
+            return (c, c);
         }
 
         double ux = dx / len, uy = dy / len, nx = -uy, ny = ux;
@@ -732,13 +862,14 @@ public class PartBuilder
         (double X, double Y) p3 = (s.X2 - nx * r, s.Y2 - ny * r);
         (double X, double Y) p4 = (s.X1 - nx * r, s.Y1 - ny * r);
 
-        sm.CreateLine(p1.X, p1.Y, 0, p2.X, p2.Y, 0);
-        sm.CreateArc(s.X2, s.Y2, 0, p2.X, p2.Y, 0, p3.X, p3.Y, 0, -1);
-        sm.CreateLine(p3.X, p3.Y, 0, p4.X, p4.Y, 0);
-        sm.CreateArc(s.X1, s.Y1, 0, p4.X, p4.Y, 0, p1.X, p1.Y, 0, -1);
+        var line1 = sm.CreateLine(p1.X, p1.Y, 0, p2.X, p2.Y, 0);
+        var end2 = sm.CreateArc(s.X2, s.Y2, 0, p2.X, p2.Y, 0, p3.X, p3.Y, 0, -1);
+        var line2 = sm.CreateLine(p3.X, p3.Y, 0, p4.X, p4.Y, 0);
+        var end1 = sm.CreateArc(s.X1, s.Y1, 0, p4.X, p4.Y, 0, p1.X, p1.Y, 0, -1);
+        return def.Slot(line1, end2, line2, end1, position);
     }
 
-    private void DrawSector(SectorSpec s)
+    private Action<SketchDefiner> DrawSector(SectorSpec s)
     {
         if (s.InnerRadius <= 0 || s.OuterRadius <= s.InnerRadius || s.AngleDeg <= 0 || s.AngleDeg >= 360)
             throw new ArgumentException("Invalid cone flat pattern (check diameters and height).");
@@ -749,10 +880,14 @@ public class PartBuilder
         var i1 = P(s.InnerRadius, a1); var i2 = P(s.InnerRadius, a2);
 
         var sm = _model.SketchManager;
-        sm.CreateArc(0, 0, 0, o1.X, o1.Y, 0, o2.X, o2.Y, 0, 1);
-        sm.CreateLine(o2.X, o2.Y, 0, i2.X, i2.Y, 0);
-        sm.CreateArc(0, 0, 0, i2.X, i2.Y, 0, i1.X, i1.Y, 0, -1);
-        sm.CreateLine(i1.X, i1.Y, 0, o1.X, o1.Y, 0);
+        var loop = new[]
+        {
+            sm.CreateArc(0, 0, 0, o1.X, o1.Y, 0, o2.X, o2.Y, 0, 1),
+            sm.CreateLine(o2.X, o2.Y, 0, i2.X, i2.Y, 0),
+            sm.CreateArc(0, 0, 0, i2.X, i2.Y, 0, i1.X, i1.Y, 0, -1),
+            sm.CreateLine(i1.X, i1.Y, 0, o1.X, o1.Y, 0)
+        };
+        return def => def.Sector(loop);
     }
 
     #endregion

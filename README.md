@@ -103,6 +103,19 @@ Tested on SolidWorks 2018:
 - A 500 x 300 x 40 mm pan (3 thick, R 3) develops to 570.137 x 370.137 mm.
 - The relief type reads back from the feature as passed.
 
+#### Fully defined sketches
+
+Every sketch the create tools make is fully defined with dimensions and relations, so the part can be edited like one drawn by hand. The geometry is drawn at exact coordinates first and each dimension just captures its value.
+- Flat blanks: a rectangle is fixed to the origin with level/plumb lines and a width and height. A rounded rectangle also gets tangent, equal-radius corners and one radius. A circle is centered on the origin with a diameter. A polygon gets level/plumb relations, plus X and Y from the origin for each vertex those relations don't already fix.
+- Holes get a diameter and X/Y from the origin. Slots get tangent, parallel sides, a width, and their two centers from the origin; a level or plumb slot shares one dimension between its centers.
+- Cone flats: both arcs on the origin, radial sides, the two radii, the included angle, and the outer ends level.
+- Bend lines are dimensioned from the origin like the blank.
+- Formed profiles: the first leg starts on the origin; each leg has its length; each bend is a horizontal/vertical relation when the leg runs along an axis, otherwise the included angle.
+- Leg holes and slots are dimensioned from the leg's start corner (the profile sketch's point, through a construction line square to the leg) and across from the profile line, matching the `x`/`y` you pass.
+- Pan flange profiles end on the base edge's two vertices, are square to it, and have one height, so they follow the base if it changes.
+
+Each sketch is checked as it is drawn and again after the rebuild. Any that is not fully defined is named in the result's notes. SolidWorks' own Flat-Pattern sketches are skipped.
+
 #### Flat size
 
 `get_sheet_metal_info` and the create tools report the flat size from the cut list's Bounding-Box sketch when there is one. Otherwise they measure the flattened body in its own plane: SolidWorks lays the flat on the fixed face, which can sit at any angle in the model (on the 45 degree leg of an angle, for example). The measure takes the smaller of two rectangles: one along the largest face's longest straight edge, and one along the model axes when the flat lies in a model plane.
@@ -119,6 +132,7 @@ Tested on SolidWorks 2018:
 - The flange length is set by the profile sketch: the flange's outside reaches the top of the rectangle, measured from the face the selected edge lies on (here the inside of the base). So for an outside height measured from the underside, the rectangle rises height minus thickness.
 - Edge-flange position codes match `swFlangePositionTypes_e`, unlike the sketched bend's: `1` (material inside) keeps the flange's outside face flush with the base edge.
 - The base flange is thickened toward -Z from a Front Plane sketch, so its top face (the one the edges are taken from) is at Z = 0.
+- `SketchManager.FullyDefineSketch` adds relations but no dimensions and leaves the sketch under defined, so the tools add dimensions themselves. Turn off `swInputDimValOnCreate` first, or each new dimension opens the Modify box. Line endpoints drawn at the same point merge into one sketch point, even with `AddToDB` on.
 - Drawings: SolidWorks auto-scales the sheet when the first view is placed, so set the scale afterwards. `Sheet.SetScale` does not stick on the shop template; `Sheet.SetProperties2` does.
 
 ## Build and publish
