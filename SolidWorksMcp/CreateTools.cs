@@ -9,10 +9,12 @@ public class CreatePartResult
 {
     public bool Success { get; set; }
     public string? Path { get; set; }
-    public double? ThicknessIn { get; set; }
+    /// <summary>Length unit of every length in this result (thickness, flat size, geometry).</summary>
+    public string Units { get; set; } = "in";
+    public double? Thickness { get; set; }
     public int BendCount { get; set; }
-    public double? FlatLengthIn { get; set; }
-    public double? FlatWidthIn { get; set; }
+    public double? FlatLength { get; set; }
+    public double? FlatWidth { get; set; }
     public string? Material { get; set; }
     /// <summary>Left open in SolidWorks (close it with close_document).</summary>
     public bool KeptOpen { get; set; }
@@ -23,7 +25,8 @@ public class CreatePartResult
 
 /// <summary>
 /// MCP tools that create NEW sheet metal parts and save them to a path. They never overwrite an
-/// existing file and never touch documents the user has open. Inches and degrees throughout.
+/// existing file and never touch documents the user has open. Lengths are in the `units` given
+/// (default inches), angles in degrees. With `units` given, the new part's document units are set to match.
 /// </summary>
 [McpServerToolType]
 public class CreateTools
@@ -38,17 +41,17 @@ public class CreateTools
     [McpServerTool(Name = "create_sheet_metal_part"), Description(
         "Creates a NEW sheet metal part (.SLDPRT) from a flat-pattern description and saves it to `path` (never overwrites). " +
         "The flat blank is an outline (rectangle with optional corner radius, circle, or polygon) with round holes and straight slots, " +
-        "all in flat-pattern inches (rectangle origin = lower-left corner). Optional bends are bend centerlines in the same flat " +
+        "all in flat-pattern coordinates in `units` (default inches; rectangle origin = lower-left corner). Optional bends are bend centerlines in the same flat " +
         "coordinates, each made as a Sketched Bend; the region containing the fixed point (default: outline center) stays put, so bend " +
         "lines must border that region (e.g. L, U, Z brackets with the middle fixed). Returns the measured flat size and bend count.")]
     public async Task<CreatePartResult> CreateSheetMetalPart(
         [Description("Full path for the new .SLDPRT. Must not exist yet.")] string path,
-        [Description("Material thickness, inches (e.g. 0.125, 10ga = 0.1345).")] double thickness,
+        [Description("Material thickness (e.g. 0.125 in, 10ga = 0.1345 in, 3 mm).")] double thickness,
         [Description("Flat blank outline.")] OutlineSpec outline,
         [Description("Round holes.")] List<HoleSpec>? holes = null,
         [Description("Straight slots (end-arc centers + width).")] List<SlotSpec>? slots = null,
         [Description("Bend lines in flat-pattern coordinates.")] List<BendSpec>? bends = null,
-        [Description("Inside bend radius, inches. Default = thickness.")] double? bendRadius = null,
+        [Description("Inside bend radius. Default = thickness.")] double? bendRadius = null,
         [Description("K-factor. Default 0.5.")] double kFactor = 0.5,
         [Description("X of a point on the region that stays fixed when bending. Default outline center.")] double? fixedX = null,
         [Description("Y of the fixed point.")] double? fixedY = null,
@@ -56,12 +59,14 @@ public class CreateTools
         [Description("Description custom property.")] string? description = null,
         [Description("Extra file custom properties.")] Dictionary<string, string>? properties = null,
         [Description("Leave the new part open in SolidWorks. Default false (saved and closed).")] bool keepOpen = false,
-        [Description("Part template (.prtdot). Default: SolidWorks' default part template.")] string? template = null)
+        [Description("Part template (.prtdot). Default: SolidWorks' default part template.")] string? template = null,
+        [Description("Length unit for every length in and out: " + LengthUnit.Choices + ". When given, the new part's document units are set to it too.")] string? units = null)
     {
-        var options = Options(thickness, bendRadius, kFactor, material, description, properties, keepOpen, template);
+        if (!TryUnit(units, out var unit, out var error)) return error;
+        var options = Options(unit, thickness, bendRadius, kFactor, material, description, properties, keepOpen, template);
         (double, double)? fixedPoint = fixedX.HasValue && fixedY.HasValue ? (fixedX.Value, fixedY.Value) : null;
 
-        return await CreateAsync(path, options, notes => (outline, null, holes ?? new(), slots ?? new(), bends ?? new(), fixedPoint), null);
+        return await CreateAsync(path, options, unit, units, notes => (outline, null, holes ?? new(), slots ?? new(), bends ?? new(), fixedPoint), null);
     }
 
     [McpServerTool(Name = "create_flange"), Description(
@@ -69,10 +74,10 @@ public class CreateTools
         "spaced holes or slots on a bolt circle. Saved to `path` (never overwrites).")]
     public async Task<CreatePartResult> CreateFlange(
         [Description("Full path for the new .SLDPRT. Must not exist yet.")] string path,
-        [Description("Material thickness, inches.")] double thickness,
-        [Description("Outside diameter, inches.")] double outsideDiameter,
-        [Description("Inside (center hole) diameter, inches. 0 = none.")] double insideDiameter = 0,
-        [Description("Bolt circle diameter, inches. Required when holeCount > 0.")] double boltCircleDiameter = 0,
+        [Description("Material thickness.")] double thickness,
+        [Description("Outside diameter.")] double outsideDiameter,
+        [Description("Inside (center hole) diameter. 0 = none.")] double insideDiameter = 0,
+        [Description("Bolt circle diameter. Required when holeCount > 0.")] double boltCircleDiameter = 0,
         [Description("Number of equally spaced holes/slots.")] int holeCount = 0,
         [Description("Hole diameter (round holes), or slot width when slotLength > 0.")] double holeDiameter = 0,
         [Description("Slot length end-arc center to center. 0 = round holes.")] double slotLength = 0,
@@ -82,11 +87,13 @@ public class CreateTools
         string? description = null,
         Dictionary<string, string>? properties = null,
         bool keepOpen = false,
-        string? template = null)
+        string? template = null,
+        [Description("Length unit for every length in and out: " + LengthUnit.Choices + ". When given, the new part's document units are set to it too.")] string? units = null)
     {
-        var options = Options(thickness, null, 0.5, material, description, properties, keepOpen, template);
+        if (!TryUnit(units, out var unit, out var error)) return error;
+        var options = Options(unit, thickness, null, 0.5, material, description, properties, keepOpen, template);
 
-        return await CreateAsync(path, options, notes =>
+        return await CreateAsync(path, options, unit, units, notes =>
         {
             if (outsideDiameter <= 0) throw new ArgumentException("outsideDiameter must be > 0.");
             if (insideDiameter >= outsideDiameter) throw new ArgumentException("insideDiameter must be smaller than outsideDiameter.");
@@ -133,22 +140,25 @@ public class CreateTools
         "(neutral) diameter. Optionally split into equal pieces (the part is ONE piece; make `pieces` of them). Saved to `path` (never overwrites).")]
     public async Task<CreatePartResult> CreateConeFlat(
         [Description("Full path for the new .SLDPRT. Must not exist yet.")] string path,
-        [Description("Material thickness, inches.")] double thickness,
-        [Description("Large end diameter, inches.")] double largeDiameter,
-        [Description("Small end diameter, inches.")] double smallDiameter,
-        [Description("Vertical height of the cone (axial distance between the ends), inches.")] double height,
+        [Description("Material thickness.")] double thickness,
+        [Description("Large end diameter.")] double largeDiameter,
+        [Description("Small end diameter.")] double smallDiameter,
+        [Description("Vertical height of the cone (axial distance between the ends).")] double height,
         [Description("What the diameters measure: \"inside\", \"outside\" or \"mean\" (mid-thickness).")] string diameterReference = "inside",
         [Description("Split the cone into this many equal pieces (seams). Default 1.")] int pieces = 1,
         string? material = null,
         string? description = null,
         Dictionary<string, string>? properties = null,
         bool keepOpen = false,
-        string? template = null)
+        string? template = null,
+        [Description("Length unit for every length in and out: " + LengthUnit.Choices + ". When given, the new part's document units are set to it too.")] string? units = null)
     {
-        var options = Options(thickness, null, 0.5, material, description, properties, keepOpen, template);
+        if (!TryUnit(units, out var unit, out var error)) return error;
+        var options = Options(unit, thickness, null, 0.5, material, description, properties, keepOpen, template);
         var geometry = new Dictionary<string, double>();
 
-        return await CreateAsync(path, options, notes =>
+        // Worked out in the caller's units (the math doesn't care); CreateAsync converts the sector.
+        return await CreateAsync(path, options, unit, units, notes =>
         {
             if (largeDiameter <= smallDiameter || smallDiameter < 0 || height <= 0)
                 throw new ArgumentException("Need largeDiameter > smallDiameter >= 0 and height > 0.");
@@ -174,11 +184,11 @@ public class CreateTools
             if (inner <= 0)
                 throw new ArgumentException("The small end is too small for a flat pattern ring (it would be a full point).");
 
-            geometry["meanLargeDiameter"] = Math.Round(rl * 2, 4);
-            geometry["meanSmallDiameter"] = Math.Round(rs * 2, 4);
-            geometry["slantHeight"] = Math.Round(outer - inner, 4);
-            geometry["flatOuterRadius"] = Math.Round(outer, 4);
-            geometry["flatInnerRadius"] = Math.Round(inner, 4);
+            geometry["meanLargeDiameter"] = unit.Round(rl * 2);
+            geometry["meanSmallDiameter"] = unit.Round(rs * 2);
+            geometry["slantHeight"] = unit.Round(outer - inner);
+            geometry["flatOuterRadius"] = unit.Round(outer);
+            geometry["flatInnerRadius"] = unit.Round(inner);
             geometry["totalSweepDeg"] = Math.Round(sweep, 4);
             geometry["pieceSweepDeg"] = Math.Round(pieceSweep, 4);
             geometry["pieces"] = pieces;
@@ -201,37 +211,58 @@ public class CreateTools
         "from its start and along the length, and are cut square to the leg. Saved to `path` (never overwrites). Returns the flat size.")]
     public async Task<CreatePartResult> CreateFormedPart(
         [Description("Full path for the new .SLDPRT. Must not exist yet.")] string path,
-        [Description("Material thickness, inches.")] double thickness,
-        [Description("Leg lengths in profile order, inches, to the virtual sharps (outside dimensions unless dimensionsTo = inside).")] List<double> legs,
-        [Description("Length the profile runs (extrude depth), inches.")] double length,
+        [Description("Material thickness.")] double thickness,
+        [Description("Leg lengths in profile order, to the virtual sharps (outside dimensions unless dimensionsTo = inside).")] List<double> legs,
+        [Description("Length the profile runs (extrude depth).")] double length,
         [Description("One bend between each pair of legs (legs.Count - 1). Default: all 90 degrees, left.")] List<FormedBendSpec>? bends = null,
         [Description("\"outside\" (default) or \"inside\": which face the leg lengths measure, relative to the first bend.")] string dimensionsTo = "outside",
         [Description("Holes on legs.")] List<FormedHoleSpec>? holes = null,
         [Description("Straight slots on legs.")] List<FormedSlotSpec>? slots = null,
-        [Description("Inside bend radius, inches. Default = thickness.")] double? bendRadius = null,
+        [Description("Inside bend radius. Default = thickness.")] double? bendRadius = null,
         [Description("K-factor. Default 0.5.")] double kFactor = 0.5,
         string? material = null,
         string? description = null,
         Dictionary<string, string>? properties = null,
         bool keepOpen = false,
-        string? template = null)
+        string? template = null,
+        [Description("Length unit for every length in and out: " + LengthUnit.Choices + ". When given, the new part's document units are set to it too.")] string? units = null)
     {
-        var options = Options(thickness, bendRadius, kFactor, material, description, properties, keepOpen, template);
-        var legList = legs ?? new List<double>();
+        if (!TryUnit(units, out var unit, out var error)) return error;
+        var options = Options(unit, thickness, bendRadius, kFactor, material, description, properties, keepOpen, template);
+        var legList = (legs ?? new List<double>()).Select(unit.ToMeters).ToList();
         var bendList = bends ?? Enumerable.Range(0, Math.Max(0, legList.Count - 1)).Select(_ => new FormedBendSpec()).ToList();
         var to = dimensionsTo?.Trim().ToLowerInvariant();
         if (to != "outside" && to != "inside")
             return new CreatePartResult { Success = false, Error = "dimensionsTo must be \"outside\" or \"inside\"." };
 
-        return await CreateAsync(path, options, (sw, notes) => PartBuilder.BuildFormed(
-            sw, options, legList, bendList, length, to == "outside", holes ?? new(), slots ?? new(), notes), null);
+        return await CreateAsync(path, options, unit, units, (sw, notes) => PartBuilder.BuildFormed(
+            sw, options, legList, bendList, unit.ToMeters(length), to == "outside",
+            (holes ?? new()).ToMeters(unit), (slots ?? new()).ToMeters(unit), notes), null);
     }
 
-    private static PartOptions Options(double thickness, double? bendRadius, double kFactor, string? material,
+    private static bool TryUnit(string? units, out LengthUnit unit, out CreatePartResult error)
+    {
+        try
+        {
+            unit = LengthUnit.Parse(units);
+            error = null!;
+            return true;
+        }
+        catch (ArgumentException ex)
+        {
+            unit = LengthUnit.Inch;
+            error = new CreatePartResult { Success = false, Error = ex.Message };
+            return false;
+        }
+    }
+
+    /// <summary>Part options, with thickness and bend radius converted to meters for the builder.</summary>
+    private static PartOptions Options(LengthUnit unit, double thickness, double? bendRadius, double kFactor, string? material,
         string? description, Dictionary<string, string>? properties, bool keepOpen, string? template) => new()
     {
-        Thickness = thickness,
-        BendRadius = bendRadius ?? thickness,
+        Unit = unit,
+        Thickness = unit.ToMeters(thickness),
+        BendRadius = unit.ToMeters(bendRadius ?? thickness),
         KFactor = kFactor,
         Material = material,
         Description = description,
@@ -240,20 +271,27 @@ public class CreateTools
         Template = template
     };
 
+    /// <summary>Builds a flat-blank part. <paramref name="describe"/> returns its shape in <paramref name="unit"/>.</summary>
     private Task<CreatePartResult> CreateAsync(
         string path,
         PartOptions options,
+        LengthUnit unit,
+        string? unitsGiven,
         Func<List<string>, (OutlineSpec? Outline, SectorSpec? Sector, List<HoleSpec> Holes, List<SlotSpec> Slots, List<BendSpec> Bends, (double, double)? Fixed)> describe,
         Dictionary<string, double>? geometry) =>
-        CreateAsync(path, options, (sw, notes) =>
+        CreateAsync(path, options, unit, unitsGiven, (sw, notes) =>
         {
             var shape = describe(notes);
-            return PartBuilder.Build(sw, options, shape.Outline, shape.Sector, shape.Holes, shape.Slots, shape.Bends, shape.Fixed, notes);
+            (double, double)? fixedPoint = shape.Fixed is { } f ? (unit.ToMeters(f.Item1), unit.ToMeters(f.Item2)) : null;
+            return PartBuilder.Build(sw, options, shape.Outline.ToMeters(unit), shape.Sector.ToMeters(unit),
+                shape.Holes.ToMeters(unit), shape.Slots.ToMeters(unit), shape.Bends.ToMeters(unit), fixedPoint, notes);
         }, geometry);
 
     private async Task<CreatePartResult> CreateAsync(
         string path,
         PartOptions options,
+        LengthUnit unit,
+        string? unitsGiven,
         Func<SldWorks, List<string>, ModelDoc2> build,
         Dictionary<string, double>? geometry)
     {
@@ -263,12 +301,14 @@ public class CreateTools
             var fullPath = NewFilePath(path, ".sldprt");
             var sw = await _session.GetSldWorksAsync();
             var model = build(sw, notes);
-            var result = new CreatePartResult { Success = true, Path = fullPath, Geometry = geometry, Notes = notes };
+            var result = new CreatePartResult { Success = true, Path = fullPath, Units = unit.Name, Geometry = geometry, Notes = notes };
 
             try
             {
+                if (!string.IsNullOrWhiteSpace(unitsGiven))
+                    unit.ApplyTo(model);
                 Save(model, fullPath);
-                Summarize(model, result);
+                Summarize(model, result, unit);
             }
             finally
             {
@@ -291,14 +331,14 @@ public class CreateTools
         }
     }
 
-    private static void Summarize(ModelDoc2 model, CreatePartResult result)
+    private static void Summarize(ModelDoc2 model, CreatePartResult result, LengthUnit unit)
     {
         if (model is not PartDoc part)
             return;
 
         var smFeature = SwUtil.FeaturesOfType(model, "SheetMetal").FirstOrDefault();
         if (smFeature?.GetDefinition() is SheetMetalFeatureData data)
-            result.ThicknessIn = Math.Round(SwUtil.ToIn(data.Thickness), 4);
+            result.Thickness = unit.Report(data.Thickness);
 
         result.BendCount = SwUtil.FeaturesOfType(model, "FlatPattern").Sum(fp => SwUtil.SubFeaturesOfType(fp, "UiBend").Count);
         result.Material = SwUtil.GetMaterial(part, "") is { Length: > 0 } m ? m : null;
@@ -306,8 +346,8 @@ public class CreateTools
         var size = ModelTools.MeasureFlatPattern(model, part, result.Notes);
         if (size != null)
         {
-            result.FlatLengthIn = Math.Round(SwUtil.ToIn(size.Value.Length), 4);
-            result.FlatWidthIn = Math.Round(SwUtil.ToIn(size.Value.Width), 4);
+            result.FlatLength = unit.Report(size.Value.Length);
+            result.FlatWidth = unit.Report(size.Value.Width);
         }
     }
 

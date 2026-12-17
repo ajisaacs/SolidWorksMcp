@@ -67,13 +67,13 @@ public class ListOpenDocumentsResult
 public class SheetMetalFeatureDto
 {
     public string FeatureName { get; set; } = "";
-    public double ThicknessIn { get; set; }
-    public double BendRadiusIn { get; set; }
+    public double Thickness { get; set; }
+    public double BendRadius { get; set; }
     /// <summary>KFactor, BendAllowance, BendDeduction, BendTable or BendCalculation.</summary>
     public string BendAllowanceType { get; set; } = "";
     public double? KFactor { get; set; }
-    public double? BendAllowanceIn { get; set; }
-    public double? BendDeductionIn { get; set; }
+    public double? BendAllowance { get; set; }
+    public double? BendDeduction { get; set; }
     public string? BendTableFile { get; set; }
     public bool UsesGaugeTable { get; set; }
     public string? GaugeTableFile { get; set; }
@@ -92,6 +92,8 @@ public class SheetMetalInfoResult
     public bool Success { get; set; }
     public string? Document { get; set; }
     public string? Configuration { get; set; }
+    /// <summary>Length unit of every length in this result.</summary>
+    public string Units { get; set; } = "in";
     public bool IsSheetMetal { get; set; }
     /// <summary>Folded, Flattened, or None.</summary>
     public string? BendState { get; set; }
@@ -100,9 +102,9 @@ public class SheetMetalInfoResult
     /// <summary>Number of bends in the flat pattern(s) (UiBend sub-features).</summary>
     public int BendCount { get; set; }
     /// <summary>Flat blank length, from the sheet metal cut-list item's "Bounding Box Length".</summary>
-    public double? FlatLengthIn { get; set; }
+    public double? FlatLength { get; set; }
     /// <summary>Flat blank width, from the sheet metal cut-list item's "Bounding Box Width".</summary>
-    public double? FlatWidthIn { get; set; }
+    public double? FlatWidth { get; set; }
     /// <summary>All cut-list item properties (SolidWorks' own sheet metal data: bounding box, cutting length, pierces, bends...).</summary>
     public List<CutListItemDto> CutListItems { get; set; } = new();
     public List<string> Notes { get; set; } = new();
@@ -160,7 +162,7 @@ public class DimensionDto
     public string FullName { get; set; } = "";
     public string Feature { get; set; } = "";
     public double Value { get; set; }
-    /// <summary>"in" or "deg".</summary>
+    /// <summary>Length unit (e.g. "in", "mm") or "deg".</summary>
     public string Unit { get; set; } = "";
     public string Kind { get; set; } = "";
     /// <summary>True for driving (model-controlling) dimensions, false for driven/reference ones.</summary>

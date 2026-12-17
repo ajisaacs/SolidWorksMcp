@@ -8,19 +8,26 @@ namespace SolidWorksMcp;
 /// Builds a new sheet metal part: one closed sketch (outline plus hole/slot loops) on the Front
 /// Plane turned into a Base-Flange, then one Sketched Bend per bend line. Everything is in
 /// flat-pattern coordinates, so hole and slot positions are exact in the flat pattern.
+/// Lengths are meters throughout, as the SolidWorks API takes them; the tools convert the
+/// caller's units at the boundary, and <see cref="PartOptions.Unit"/> is only for messages.
 /// </summary>
 public class PartBuilder
 {
     private readonly SldWorks _sw;
     private readonly ModelDoc2 _model;
     private readonly List<string> _notes;
+    private readonly LengthUnit _unit;
 
-    private PartBuilder(SldWorks sw, ModelDoc2 model, List<string> notes)
+    private PartBuilder(SldWorks sw, ModelDoc2 model, List<string> notes, LengthUnit unit)
     {
         _sw = sw;
         _model = model;
         _notes = notes;
+        _unit = unit;
     }
+
+    /// <summary>A length in meters, as text in the caller's unit, for messages.</summary>
+    private string Show(double meters) => $"{_unit.Report(meters)} {_unit.Name}";
 
     /// <summary>Creates the part in a new, unsaved document. The caller saves it.</summary>
     public static ModelDoc2 Build(
@@ -38,7 +45,7 @@ public class PartBuilder
             throw new ArgumentException("thickness must be > 0.");
 
         var model = NewPart(sw, options);
-        var builder = new PartBuilder(sw, model, notes);
+        var builder = new PartBuilder(sw, model, notes, options.Unit);
         try
         {
             builder.BaseFlange(options, outline, sector, holes, slots);
@@ -104,7 +111,7 @@ public class PartBuilder
             notes.Add($"Bends turn both ways: legs are dimensioned to the {(dimensionsOutside ? "outside" : "inside")} of the FIRST bend, so for later bends that turn the other way they are to the opposite face.");
 
         var model = NewPart(sw, options);
-        var builder = new PartBuilder(sw, model, notes);
+        var builder = new PartBuilder(sw, model, notes, options.Unit);
         try
         {
             builder.FormedBaseFlange(options, profile, length, dimensionsOutside);
@@ -128,7 +135,7 @@ public class PartBuilder
         }
     }
 
-    /// <summary>Profile polyline in inches on the Front Plane: Points[i]..Points[i+1] is leg i.</summary>
+    /// <summary>Profile polyline in meters on the Front Plane: Points[i]..Points[i+1] is leg i.</summary>
     private sealed record Profile(List<(double X, double Y)> Points, double[] MaterialSideOfFirstBend)
     {
         public static Profile Compute(IReadOnlyList<double> legs, IReadOnlyList<FormedBendSpec> bends)
@@ -172,7 +179,7 @@ public class PartBuilder
             for (int i = 0; i + 1 < profile.Points.Count; i++)
             {
                 var a = profile.Points[i]; var b = profile.Points[i + 1];
-                sm.CreateLine(In(a.X), In(a.Y), 0, In(b.X), In(b.Y), 0);
+                sm.CreateLine(a.X, a.Y, 0, b.X, b.Y, 0);
             }
         }
         finally
@@ -195,15 +202,15 @@ public class PartBuilder
         if (!dimensionsOutside) side = new[] { -side[0], -side[1] };
         var leg0 = profile.Points;
         (double X, double Y) mid = ((leg0[0].X + leg0[1].X) / 2, (leg0[0].Y + leg0[1].Y) / 2);
-        var probe = new[] { In(mid.X + side[0] * options.Thickness), In(mid.Y + side[1] * options.Thickness) };
+        var probe = new[] { mid.X + side[0] * options.Thickness, mid.Y + side[1] * options.Thickness };
 
         foreach (bool reverse in new[] { false, true })
         {
             _model.ClearSelection2(true);
             sketch.Select2(false, 0);
             var feature = fm.InsertSheetMetalBaseFlange2(
-                In(options.Thickness), reverse, In(options.BendRadius > 0 ? options.BendRadius : options.Thickness),
-                In(length), 0, false, (int)swEndConditions_e.swEndCondBlind, 0, 0, cba,
+                options.Thickness, reverse, options.BendRadius > 0 ? options.BendRadius : options.Thickness,
+                length, 0, false, (int)swEndConditions_e.swEndCondBlind, 0, 0, cba,
                 false, (int)swSheetMetalReliefTypes_e.swSheetMetalReliefRectangular, 0, 0, 0.5, true,
                 false, false, false);
 
@@ -213,7 +220,7 @@ public class PartBuilder
             var box = BodyBox();
             _zSign = box[5] > 1e-9 ? 1 : -1;
 
-            if (HasPlanarFaceThrough(new[] { probe[0], probe[1], _zSign * In(length) / 2 }, new[] { side[0], side[1], 0.0 }))
+            if (HasPlanarFaceThrough(new[] { probe[0], probe[1], _zSign * length / 2 }, new[] { side[0], side[1], 0.0 }))
                 return;
 
             _model.EditUndo2(1);
@@ -223,8 +230,8 @@ public class PartBuilder
         _model.ClearSelection2(true);
         sketch.Select2(false, 0);
         fm.InsertSheetMetalBaseFlange2(
-            In(options.Thickness), false, In(options.BendRadius > 0 ? options.BendRadius : options.Thickness),
-            In(length), 0, false, (int)swEndConditions_e.swEndCondBlind, 0, 0, cba,
+            options.Thickness, false, options.BendRadius > 0 ? options.BendRadius : options.Thickness,
+            length, 0, false, (int)swEndConditions_e.swEndCondBlind, 0, 0, cba,
             false, (int)swSheetMetalReliefTypes_e.swSheetMetalReliefRectangular, 0, 0, 0.5, true,
             false, false, false);
     }
@@ -260,7 +267,7 @@ public class PartBuilder
         var start = profile.Points[leg];
         var u = profile.Dir(leg);
         (double X, double Y, double Z) Model(double along, double across) =>
-            (In(start.X + u.X * along), In(start.Y + u.Y * along), _zSign * In(across));
+            (start.X + u.X * along, start.Y + u.Y * along, _zSign * across);
 
         // Sketch on the dimensioned face: the one containing the profile line of this leg.
         var end = profile.Points[leg + 1];
@@ -279,16 +286,16 @@ public class PartBuilder
         {
             foreach (var h in holes)
             {
-                if (h.Diameter <= 0) throw new ArgumentException($"Leg {leg} hole at ({h.X}, {h.Y}) needs a diameter > 0.");
+                if (h.Diameter <= 0) throw new ArgumentException($"Leg {leg} hole at ({Show(h.X)}, {Show(h.Y)}) needs a diameter > 0.");
                 var m = Model(h.X, h.Y);
                 var c = ToSketch(m.X, m.Y, m.Z);
-                sm.CreateCircleByRadius(c.X, c.Y, 0, In(h.Diameter / 2));
+                sm.CreateCircleByRadius(c.X, c.Y, 0, h.Diameter / 2);
             }
             foreach (var s in slots)
             {
                 var m1 = Model(s.X1, s.Y1); var m2 = Model(s.X2, s.Y2);
                 var c1 = ToSketch(m1.X, m1.Y, m1.Z); var c2 = ToSketch(m2.X, m2.Y, m2.Z);
-                DrawSlot(new SlotSpec { X1 = ToIn(c1.X), Y1 = ToIn(c1.Y), X2 = ToIn(c2.X), Y2 = ToIn(c2.Y), Width = s.Width });
+                DrawSlot(new SlotSpec { X1 = c1.X, Y1 = c1.Y, X2 = c2.X, Y2 = c2.Y, Width = s.Width });
             }
         }
         finally
@@ -363,8 +370,8 @@ public class PartBuilder
             foreach (var h in holes)
             {
                 if (h.Diameter <= 0)
-                    throw new ArgumentException($"Hole at ({h.X}, {h.Y}) needs a diameter > 0.");
-                sm.CreateCircleByRadius(In(h.X), In(h.Y), 0, In(h.Diameter / 2));
+                    throw new ArgumentException($"Hole at ({Show(h.X)}, {Show(h.Y)}) needs a diameter > 0.");
+                sm.CreateCircleByRadius(h.X, h.Y, 0, h.Diameter / 2);
             }
 
             foreach (var s in slots)
@@ -384,7 +391,7 @@ public class PartBuilder
         cba.KFactor = options.KFactor;
 
         var feature = fm.InsertSheetMetalBaseFlange2(
-            In(options.Thickness), false, In(options.BendRadius > 0 ? options.BendRadius : options.Thickness),
+            options.Thickness, false, options.BendRadius > 0 ? options.BendRadius : options.Thickness,
             0, 0, false, 0, 0, 0, cba,
             false, (int)swSheetMetalReliefTypes_e.swSheetMetalReliefRectangular, 0, 0, 0.5, true,
             false, false, false);
@@ -400,16 +407,16 @@ public class PartBuilder
 
         // Sketch the bend line on the top face, on the region that stays fixed.
         _model.ClearSelection2(true);
-        if (!_model.Extension.SelectByID2("", "FACE", In(fixedAt.X), In(fixedAt.Y), topZ, false, 0, null, 0))
-            throw new InvalidOperationException($"Bend {index}: could not find the part's top face at the fixed point ({fixedAt.X}, {fixedAt.Y}). Pass fixedX/fixedY on solid material.");
+        if (!_model.Extension.SelectByID2("", "FACE", fixedAt.X, fixedAt.Y, topZ, false, 0, null, 0))
+            throw new InvalidOperationException($"Bend {index}: could not find the part's top face at the fixed point ({Show(fixedAt.X)}, {Show(fixedAt.Y)}). Pass fixedX/fixedY on solid material.");
 
         var sm = _model.SketchManager;
         sm.InsertSketch(true);
         sm.AddToDB = true;
         try
         {
-            var (x1, y1) = ToSketch(In(bend.X1), In(bend.Y1), topZ);
-            var (x2, y2) = ToSketch(In(bend.X2), In(bend.Y2), topZ);
+            var (x1, y1) = ToSketch(bend.X1, bend.Y1, topZ);
+            var (x2, y2) = ToSketch(bend.X2, bend.Y2, topZ);
             if (sm.CreateLine(x1, y1, 0, x2, y2, 0) == null)
                 throw new InvalidOperationException($"Bend {index}: could not draw the bend line.");
         }
@@ -426,7 +433,7 @@ public class PartBuilder
         var sketchName = sketch.Name;
 
         bool wantUp = !string.Equals(bend.Direction, "down", StringComparison.OrdinalIgnoreCase);
-        double radius = In(bend.Radius ?? (options.BendRadius > 0 ? options.BendRadius : options.Thickness));
+        double radius = bend.Radius ?? (options.BendRadius > 0 ? options.BendRadius : options.Thickness);
 
         var cba = _model.FeatureManager.CreateCustomBendAllowance();
         cba.Type = (int)swBendAllowanceTypes_e.swBendAllowanceKFactor;
@@ -438,7 +445,7 @@ public class PartBuilder
             // a non-null custom bend allowance; it returns null without one.
             _model.ClearSelection2(true);
             sketch.Select2(false, 0);
-            _model.Extension.SelectByID2("", "FACE", In(fixedAt.X), In(fixedAt.Y), topZ, true, 0, null, 0);
+            _model.Extension.SelectByID2("", "FACE", fixedAt.X, fixedAt.Y, topZ, true, 0, null, 0);
 
             var feature = _model.FeatureManager.InsertSheetMetal3dBend(
                 Rad(bend.Angle), false, radius, flip, BendCenterLine, cba);
@@ -507,7 +514,7 @@ public class PartBuilder
         {
             case "circle":
                 if (o.Diameter <= 0) throw new ArgumentException("A circle outline needs a diameter > 0.");
-                sm.CreateCircleByRadius(0, 0, 0, In(o.Diameter / 2));
+                sm.CreateCircleByRadius(0, 0, 0, o.Diameter / 2);
                 break;
 
             case "polygon":
@@ -516,7 +523,7 @@ public class PartBuilder
                 {
                     var a = o.Points[i];
                     var b = o.Points[(i + 1) % o.Points.Count];
-                    sm.CreateLine(In(a[0]), In(a[1]), 0, In(b[0]), In(b[1]), 0);
+                    sm.CreateLine(a[0], a[1], 0, b[0], b[1], 0);
                 }
                 break;
 
@@ -532,24 +539,24 @@ public class PartBuilder
         var sm = _model.SketchManager;
         if (r <= 0)
         {
-            sm.CreateLine(0, 0, 0, In(w), 0, 0);
-            sm.CreateLine(In(w), 0, 0, In(w), In(h), 0);
-            sm.CreateLine(In(w), In(h), 0, 0, In(h), 0);
-            sm.CreateLine(0, In(h), 0, 0, 0, 0);
+            sm.CreateLine(0, 0, 0, w, 0, 0);
+            sm.CreateLine(w, 0, 0, w, h, 0);
+            sm.CreateLine(w, h, 0, 0, h, 0);
+            sm.CreateLine(0, h, 0, 0, 0, 0);
             return;
         }
 
         if (2 * r > Math.Min(w, h)) throw new ArgumentException("cornerRadius is more than half the rectangle's width or height.");
 
         // Counterclockwise from the bottom edge.
-        sm.CreateLine(In(r), 0, 0, In(w - r), 0, 0);
-        sm.CreateArc(In(w - r), In(r), 0, In(w - r), 0, 0, In(w), In(r), 0, 1);
-        sm.CreateLine(In(w), In(r), 0, In(w), In(h - r), 0);
-        sm.CreateArc(In(w - r), In(h - r), 0, In(w), In(h - r), 0, In(w - r), In(h), 0, 1);
-        sm.CreateLine(In(w - r), In(h), 0, In(r), In(h), 0);
-        sm.CreateArc(In(r), In(h - r), 0, In(r), In(h), 0, 0, In(h - r), 0, 1);
-        sm.CreateLine(0, In(h - r), 0, 0, In(r), 0);
-        sm.CreateArc(In(r), In(r), 0, 0, In(r), 0, In(r), 0, 0, 1);
+        sm.CreateLine(r, 0, 0, w - r, 0, 0);
+        sm.CreateArc(w - r, r, 0, w - r, 0, 0, w, r, 0, 1);
+        sm.CreateLine(w, r, 0, w, h - r, 0);
+        sm.CreateArc(w - r, h - r, 0, w, h - r, 0, w - r, h, 0, 1);
+        sm.CreateLine(w - r, h, 0, r, h, 0);
+        sm.CreateArc(r, h - r, 0, r, h, 0, 0, h - r, 0, 1);
+        sm.CreateLine(0, h - r, 0, 0, r, 0);
+        sm.CreateArc(r, r, 0, 0, r, 0, r, 0, 0, 1);
     }
 
     private void DrawSlot(SlotSpec s)
@@ -562,7 +569,7 @@ public class PartBuilder
         var sm = _model.SketchManager;
         if (len < 1e-9)
         {
-            sm.CreateCircleByRadius(In(s.X1), In(s.Y1), 0, In(r));
+            sm.CreateCircleByRadius(s.X1, s.Y1, 0, r);
             return;
         }
 
@@ -572,10 +579,10 @@ public class PartBuilder
         (double X, double Y) p3 = (s.X2 - nx * r, s.Y2 - ny * r);
         (double X, double Y) p4 = (s.X1 - nx * r, s.Y1 - ny * r);
 
-        sm.CreateLine(In(p1.X), In(p1.Y), 0, In(p2.X), In(p2.Y), 0);
-        sm.CreateArc(In(s.X2), In(s.Y2), 0, In(p2.X), In(p2.Y), 0, In(p3.X), In(p3.Y), 0, -1);
-        sm.CreateLine(In(p3.X), In(p3.Y), 0, In(p4.X), In(p4.Y), 0);
-        sm.CreateArc(In(s.X1), In(s.Y1), 0, In(p4.X), In(p4.Y), 0, In(p1.X), In(p1.Y), 0, -1);
+        sm.CreateLine(p1.X, p1.Y, 0, p2.X, p2.Y, 0);
+        sm.CreateArc(s.X2, s.Y2, 0, p2.X, p2.Y, 0, p3.X, p3.Y, 0, -1);
+        sm.CreateLine(p3.X, p3.Y, 0, p4.X, p4.Y, 0);
+        sm.CreateArc(s.X1, s.Y1, 0, p4.X, p4.Y, 0, p1.X, p1.Y, 0, -1);
     }
 
     private void DrawSector(SectorSpec s)
@@ -589,10 +596,10 @@ public class PartBuilder
         var i1 = P(s.InnerRadius, a1); var i2 = P(s.InnerRadius, a2);
 
         var sm = _model.SketchManager;
-        sm.CreateArc(0, 0, 0, In(o1.X), In(o1.Y), 0, In(o2.X), In(o2.Y), 0, 1);
-        sm.CreateLine(In(o2.X), In(o2.Y), 0, In(i2.X), In(i2.Y), 0);
-        sm.CreateArc(0, 0, 0, In(i2.X), In(i2.Y), 0, In(i1.X), In(i1.Y), 0, -1);
-        sm.CreateLine(In(i1.X), In(i1.Y), 0, In(o1.X), In(o1.Y), 0);
+        sm.CreateArc(0, 0, 0, o1.X, o1.Y, 0, o2.X, o2.Y, 0, 1);
+        sm.CreateLine(o2.X, o2.Y, 0, i2.X, i2.Y, 0);
+        sm.CreateArc(0, 0, 0, i2.X, i2.Y, 0, i1.X, i1.Y, 0, -1);
+        sm.CreateLine(i1.X, i1.Y, 0, o1.X, o1.Y, 0);
     }
 
     #endregion

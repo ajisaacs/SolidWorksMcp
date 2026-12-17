@@ -16,7 +16,32 @@ stdout is the MCP channel, so `Program` sends `Console.Out` to stderr.
 
 ## Tools
 
-Lengths are inches and angles degrees, unless noted.
+Angles are in degrees. Lengths are in inches unless a tool is given `units` (see [Units](#units)).
+
+### Units
+
+Every tool that takes or reports lengths (`create_*`, `get_sheet_metal_info`, `get_dimensions`) has an optional `units` parameter. It accepts any length unit SolidWorks offers:
+
+| `units` | Unit |
+|---------|------|
+| `in` (default) | inches |
+| `ft` | feet |
+| `mil` | thousandths of an inch |
+| `uin` | microinches |
+| `mm` | millimeters |
+| `cm` | centimeters |
+| `m` | meters |
+| `um` | microns |
+| `nm` | nanometers |
+| `angstrom` | angstroms |
+
+Spelled-out names work too (`millimeters`, `inch`, `micron`, and so on).
+
+- **Create tools** take every length in `units` and report in it. Passing `units` also sets the new part's document units: the standard IPS, MMGS, CGS or MKS system for in, mm, cm or m, otherwise a custom system with that length unit. Without `units` the inputs are inches and the template's units are left alone.
+- **Read tools** report in `units`. `"document"` reports in the document's own length unit. SolidWorks' feet-inches display unit reads as inches.
+- `create_drawing` reports the sheet size in `units`.
+- Internally everything is meters, the unit the SolidWorks API always uses whatever the document's units are. The tools convert to meters once, on the way in, and back to `units` on the way out; `PartBuilder` works only in meters.
+- Each result says which unit it's in (`units` on the result, `unit` on each dimension). Rounding keeps the same precision in every unit: 4 decimal places in inches works out to 3 in mm and 6 in feet or meters.
 
 ### Inspect
 
@@ -64,6 +89,7 @@ Tested on SolidWorks 2018:
 - A 2 x 2 x 4 angle (0.1196 thick, R 0.125, K 0.5) measures exactly 2.000 x 2.000 over the outside, with a 3.8011 flat.
 - A 1.5 x 3 x 1.5 channel's flange hole and web slot land at the hand-calculated positions in the exported flat.
 - A 45 degree angle develops to 3.9425.
+- The same 2 x 2 x 4 angle given in mm (`units: "mm"`, 50.8 x 50.8 x 101.6, 3.03784 thick, R 3.175) develops to 96.5475 mm, the same as 3.8011 in, and the part is saved with MMGS units.
 
 #### Flat size
 

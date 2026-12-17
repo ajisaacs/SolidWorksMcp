@@ -11,7 +11,7 @@ namespace SolidWorksMcp;
 /// MCP tools for opening SolidWorks files by path and reading what's in them (sheet metal data,
 /// custom properties, features, dimensions, assembly components). Nothing here saves or edits a
 /// model; documents are opened read-only, and only documents this server opened can be closed.
-/// Lengths are reported in inches, angles in degrees.
+/// Lengths are reported in the `units` asked for (default inches), angles in degrees.
 /// </summary>
 [McpServerToolType]
 public class ModelTools
@@ -189,11 +189,14 @@ public class ModelTools
     [McpServerTool(Name = "get_sheet_metal_info"), Description("Reads sheet metal data from a part: thickness, bend radius, K-factor / bend allowance / bend deduction (per Sheet-Metal feature), bend count, flat blank size, material, and SolidWorks' sheet metal cut-list properties. Works on the active document, or on an open document by path.")]
     public async Task<SheetMetalInfoResult> GetSheetMetalInfo(
         [Description("Full path of an open part. Omit for the active document.")]
-        string? path = null)
+        string? path = null,
+        [Description("Length unit to report in: " + LengthUnit.Choices + ", or \"document\" for the document's own units.")]
+        string? units = null)
     {
         try
         {
             var model = await _session.ResolveAsync(path);
+            var unit = LengthUnit.ParseFor(units, model);
             if (model is not PartDoc part)
                 return new SheetMetalInfoResult { Success = false, Error = $"{model.GetTitle()} is not a part." };
 
@@ -203,6 +206,7 @@ public class ModelTools
                 Success = true,
                 Document = model.GetPathName(),
                 Configuration = config,
+                Units = unit.Name,
                 Material = SwUtil.GetMaterial(part, config ?? ""),
                 BendState = ((swSMBendState_e)model.GetBendState()).ToString().Replace("swSMBendState", "")
             };
@@ -210,7 +214,7 @@ public class ModelTools
             foreach (var feature in AllFeatures(model).Where(f => f.GetTypeName2() == "SheetMetal"))
             {
                 if (feature.GetDefinition() is SheetMetalFeatureData data)
-                    result.SheetMetal.Add(ToDto(feature, data));
+                    result.SheetMetal.Add(ToDto(feature, data, unit));
             }
 
             result.IsSheetMetal = result.SheetMetal.Count > 0;
@@ -225,16 +229,16 @@ public class ModelTools
 
             result.CutListItems = ReadCutListItems(model);
 
-            var lengthUnit = DocLengthToInches(model);
+            var docUnit = LengthUnit.OfDocument(model);
             var sheetItems = result.CutListItems
                 .Where(i => i.Properties.ContainsKey("Bounding Box Length"))
                 .ToList();
 
             if (sheetItems.Count > 0)
             {
-                result.FlatLengthIn = ParseLength(sheetItems[0].Properties["Bounding Box Length"], lengthUnit);
-                result.FlatWidthIn = sheetItems[0].Properties.TryGetValue("Bounding Box Width", out var w)
-                    ? ParseLength(w, lengthUnit)
+                result.FlatLength = ParseLength(sheetItems[0].Properties["Bounding Box Length"], docUnit, unit);
+                result.FlatWidth = sheetItems[0].Properties.TryGetValue("Bounding Box Width", out var w)
+                    ? ParseLength(w, docUnit, unit)
                     : null;
 
                 if (sheetItems.Count > 1)
@@ -247,8 +251,8 @@ public class ModelTools
                 var size = MeasureFlatPattern(model, part, result.Notes);
                 if (size != null)
                 {
-                    result.FlatLengthIn = Math.Round(SwUtil.ToIn(size.Value.Length), 4);
-                    result.FlatWidthIn = Math.Round(SwUtil.ToIn(size.Value.Width), 4);
+                    result.FlatLength = unit.Report(size.Value.Length);
+                    result.FlatWidth = unit.Report(size.Value.Width);
                 }
             }
             else
@@ -346,18 +350,21 @@ public class ModelTools
         }
     }
 
-    [McpServerTool(Name = "get_dimensions"), Description("Lists the dimensions of a part or assembly (sketch and feature dimensions) with full names like \"D1@Sketch1@PART.SLDPRT\", owning feature, value (inches or degrees, in the active configuration) and whether each is driving or driven.")]
+    [McpServerTool(Name = "get_dimensions"), Description("Lists the dimensions of a part or assembly (sketch and feature dimensions) with full names like \"D1@Sketch1@PART.SLDPRT\", owning feature, value (lengths in `units`, default inches; angles in degrees; in the active configuration) and whether each is driving or driven.")]
     public async Task<DimensionsResult> GetDimensions(
         [Description("Full path of an open document. Omit for the active document.")]
         string? path = null,
         [Description("Only dimensions of features whose name contains this text (case-insensitive), e.g. \"Sketch1\" or \"Edge-Flange\".")]
         string? featureFilter = null,
         [Description("Include driven (reference) dimensions. Default false: driving dimensions only.")]
-        bool includeDriven = false)
+        bool includeDriven = false,
+        [Description("Length unit to report in: " + LengthUnit.Choices + ", or \"document\" for the document's own units.")]
+        string? units = null)
     {
         try
         {
             var model = await _session.ResolveAsync(path);
+            var unit = LengthUnit.ParseFor(units, model);
             var dims = new List<DimensionDto>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -388,8 +395,8 @@ public class ModelTools
                     {
                         FullName = dim.FullName,
                         Feature = featureName,
-                        Value = Math.Round(angular ? system * 180.0 / Math.PI : SwUtil.ToIn(system), 6),
-                        Unit = angular ? "deg" : "in",
+                        Value = angular ? Math.Round(system * 180.0 / Math.PI, 6) : unit.Report(system, 6),
+                        Unit = angular ? "deg" : unit.Name,
                         Kind = kind.ToString().Replace("sw", "").Replace("Dimension", ""),
                         Driving = driving
                     });
@@ -687,13 +694,13 @@ public class ModelTools
         }
     }
 
-    private static SheetMetalFeatureDto ToDto(Feature feature, SheetMetalFeatureData data)
+    private static SheetMetalFeatureDto ToDto(Feature feature, SheetMetalFeatureData data, LengthUnit unit)
     {
         var dto = new SheetMetalFeatureDto
         {
             FeatureName = feature.Name,
-            ThicknessIn = Math.Round(SwUtil.ToIn(data.Thickness), 6),
-            BendRadiusIn = Math.Round(SwUtil.ToIn(data.BendRadius), 6),
+            Thickness = unit.Report(data.Thickness, 6),
+            BendRadius = unit.Report(data.BendRadius, 6),
             AutoRelief = data.UseAutoRelief,
             ReliefRatio = data.UseAutoRelief ? data.ReliefRatio : null
         };
@@ -716,10 +723,10 @@ public class ModelTools
                 dto.KFactor = custom?.KFactor ?? data.KFactor;
                 break;
             case swBendAllowanceTypes_e.swBendAllowanceDirect:
-                dto.BendAllowanceIn = Math.Round(SwUtil.ToIn(custom?.BendAllowance ?? data.BendAllowance), 6);
+                dto.BendAllowance = unit.Report(custom?.BendAllowance ?? data.BendAllowance, 6);
                 break;
             case swBendAllowanceTypes_e.swBendAllowanceDeduction:
-                dto.BendDeductionIn = Math.Round(SwUtil.ToIn(custom?.BendDeduction ?? data.BendAllowance), 6);
+                dto.BendDeduction = unit.Report(custom?.BendDeduction ?? data.BendAllowance, 6);
                 break;
             default:
                 dto.BendTableFile = NullIfEmpty(custom?.BendTableFile ?? data.BendTableFile);
@@ -785,32 +792,28 @@ public class ModelTools
         return list;
     }
 
-    /// <summary>Factor converting the document's linear unit to inches (cut-list values are in document units).</summary>
-    private static double DocLengthToInches(ModelDoc2 model)
-    {
-        var unit = (swLengthUnit_e)model.GetUserPreferenceIntegerValue((int)swUserPreferenceIntegerValue_e.swUnitsLinear);
-        return unit switch
-        {
-            swLengthUnit_e.swMM => 1 / 25.4,
-            swLengthUnit_e.swCM => 1 / 2.54,
-            swLengthUnit_e.swMETER => 39.37007874,
-            swLengthUnit_e.swFEET or swLengthUnit_e.swFEETINCHES => 12,
-            swLengthUnit_e.swMIL => 0.001,
-            swLengthUnit_e.swUIN => 0.000001,
-            swLengthUnit_e.swMICRON => 1 / 25400.0,
-            swLengthUnit_e.swANGSTROM or swLengthUnit_e.swNANOMETER => 1 / 25400000.0,
-            _ => 1
-        };
-    }
-
     private static readonly Regex LeadingNumber = new(@"-?\d+(\.\d+)?", RegexOptions.Compiled);
+    private static readonly Regex FeetInches = new(@"^\s*(-?\d+(?:\.\d+)?)\s*'\s*-?\s*(\d+(?:\.\d+)?)?", RegexOptions.Compiled);
 
-    private static double? ParseLength(string text, double toInches)
+    /// <summary>
+    /// Reads a cut-list length (text in the document's units, e.g. "12.5" or, in feet-inches,
+    /// "1'-0.5\"") and converts it to <paramref name="to"/>.
+    /// </summary>
+    private static double? ParseLength(string text, LengthUnit docUnit, LengthUnit to)
     {
-        var m = LeadingNumber.Match(text ?? "");
+        text ??= "";
+        var fi = FeetInches.Match(text);
+        if (fi.Success)
+        {
+            double feet = double.Parse(fi.Groups[1].Value, CultureInfo.InvariantCulture);
+            double inches = fi.Groups[2].Success ? double.Parse(fi.Groups[2].Value, CultureInfo.InvariantCulture) : 0;
+            return to.Round(to.FromInches(feet * 12 + Math.Sign(feet == 0 ? 1 : feet) * inches));
+        }
+
+        var m = LeadingNumber.Match(text);
         if (!m.Success || !double.TryParse(m.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var v))
             return null;
-        return Math.Round(v * toInches, 4);
+        return to.Report(docUnit.ToMeters(v));
     }
 
     private static string? ActiveConfigName(ModelDoc2 model)

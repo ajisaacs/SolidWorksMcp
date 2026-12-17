@@ -3,13 +3,12 @@ using SolidWorks.Interop.sldworks;
 
 namespace SolidWorksMcp;
 
-/// <summary>Small SolidWorks API helpers. SolidWorks works in meters and radians; the tools speak inches and degrees.</summary>
+/// <summary>
+/// Small SolidWorks API helpers. SolidWorks works in meters and radians; the tools take degrees,
+/// and convert lengths with <see cref="LengthUnit"/>.
+/// </summary>
 public static class SwUtil
 {
-    public const double MetersPerInch = 0.0254;
-
-    public static double In(double inches) => inches * MetersPerInch;
-    public static double ToIn(double meters) => meters / MetersPerInch;
     public static double Rad(double degrees) => degrees * Math.PI / 180.0;
 
     public static List<Feature> FeaturesOfType(ModelDoc2 model, string typeName)

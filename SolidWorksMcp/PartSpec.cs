@@ -2,7 +2,8 @@ using System.ComponentModel;
 
 namespace SolidWorksMcp;
 
-// Inputs for the part-creation tools. All lengths are inches, angles degrees, in flat-pattern
+// Inputs for the part-creation tools. Lengths are in the tool's `units` (converted to meters by
+// SpecUnits before building), angles degrees, in flat-pattern
 // (X, Y) coordinates on the sketch plane, origin at the lower-left of a rectangle outline or
 // the center of a circle outline.
 
@@ -70,6 +71,8 @@ public class SectorSpec
 
 public class PartOptions
 {
+    /// <summary>The caller's length unit, for messages only: every length here is meters.</summary>
+    public LengthUnit Unit { get; set; } = LengthUnit.Inch;
     public double Thickness { get; set; }
     public double BendRadius { get; set; }
     public double KFactor { get; set; } = 0.5;
@@ -118,4 +121,61 @@ public class FormedSlotSpec
     public double Y2 { get; set; }
     [Description("Slot width (= end arc diameter).")]
     public double Width { get; set; }
+}
+
+/// <summary>
+/// Converts tool inputs from the caller's length unit into the meters the builder (and SolidWorks) works in.
+/// Angles, counts and the K-factor are left alone.
+/// </summary>
+public static class SpecUnits
+{
+    public static OutlineSpec? ToMeters(this OutlineSpec? o, LengthUnit u) => o == null ? null : new OutlineSpec
+    {
+        Shape = o.Shape,
+        Width = u.ToMeters(o.Width),
+        Height = u.ToMeters(o.Height),
+        CornerRadius = u.ToMeters(o.CornerRadius),
+        Diameter = u.ToMeters(o.Diameter),
+        Points = o.Points?.Select(p => p.Select(u.ToMeters).ToArray()).ToList()
+    };
+
+    public static List<HoleSpec> ToMeters(this List<HoleSpec> holes, LengthUnit u) =>
+        holes.Select(h => new HoleSpec { X = u.ToMeters(h.X), Y = u.ToMeters(h.Y), Diameter = u.ToMeters(h.Diameter) }).ToList();
+
+    public static List<SlotSpec> ToMeters(this List<SlotSpec> slots, LengthUnit u) =>
+        slots.Select(s => new SlotSpec
+        {
+            X1 = u.ToMeters(s.X1), Y1 = u.ToMeters(s.Y1),
+            X2 = u.ToMeters(s.X2), Y2 = u.ToMeters(s.Y2),
+            Width = u.ToMeters(s.Width)
+        }).ToList();
+
+    public static List<BendSpec> ToMeters(this List<BendSpec> bends, LengthUnit u) =>
+        bends.Select(b => new BendSpec
+        {
+            X1 = u.ToMeters(b.X1), Y1 = u.ToMeters(b.Y1),
+            X2 = u.ToMeters(b.X2), Y2 = u.ToMeters(b.Y2),
+            Angle = b.Angle,
+            Direction = b.Direction,
+            Radius = b.Radius.HasValue ? u.ToMeters(b.Radius.Value) : null
+        }).ToList();
+
+    public static SectorSpec? ToMeters(this SectorSpec? s, LengthUnit u) => s == null ? null : new SectorSpec
+    {
+        InnerRadius = u.ToMeters(s.InnerRadius),
+        OuterRadius = u.ToMeters(s.OuterRadius),
+        AngleDeg = s.AngleDeg
+    };
+
+    public static List<FormedHoleSpec> ToMeters(this List<FormedHoleSpec> holes, LengthUnit u) =>
+        holes.Select(h => new FormedHoleSpec { Leg = h.Leg, X = u.ToMeters(h.X), Y = u.ToMeters(h.Y), Diameter = u.ToMeters(h.Diameter) }).ToList();
+
+    public static List<FormedSlotSpec> ToMeters(this List<FormedSlotSpec> slots, LengthUnit u) =>
+        slots.Select(s => new FormedSlotSpec
+        {
+            Leg = s.Leg,
+            X1 = u.ToMeters(s.X1), Y1 = u.ToMeters(s.Y1),
+            X2 = u.ToMeters(s.X2), Y2 = u.ToMeters(s.Y2),
+            Width = u.ToMeters(s.Width)
+        }).ToList();
 }

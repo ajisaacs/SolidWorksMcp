@@ -11,8 +11,9 @@ public class CreateDrawingResult
     public string? Path { get; set; }
     public string? Template { get; set; }
     public string? Scale { get; set; }
-    /// <summary>Sheet width x height, inches.</summary>
+    /// <summary>Sheet width x height, in <see cref="Units"/>.</summary>
     public string? SheetSize { get; set; }
+    public string Units { get; set; } = "in";
     public List<string> Views { get; set; } = new();
     public bool KeptOpen { get; set; }
     public List<string> Notes { get; set; } = new();
@@ -46,7 +47,8 @@ public class DrawingTools
         [Description("Include the flat-pattern view (sheet metal only). Default true.")] bool flatPattern = true,
         [Description("Import the model's dimensions into the views. Default false.")] bool insertDimensions = false,
         [Description("Drawing template (.drwdot). Default: SolidWorks' default drawing template.")] string? template = null,
-        [Description("Leave the drawing open in SolidWorks. Default false (saved and closed).")] bool keepOpen = false)
+        [Description("Leave the drawing open in SolidWorks. Default false (saved and closed).")] bool keepOpen = false,
+        [Description("Length unit for the reported sheet size: " + LengthUnit.Choices + ", or \"document\" for the drawing template's units.")] string? units = null)
     {
         var result = new CreateDrawingResult();
         OpenOutcome? partOutcome = null;
@@ -95,7 +97,9 @@ public class DrawingTools
 
             var props = (double[])sheet.GetProperties2();
             double w = props[5], h = props[6];
-            result.SheetSize = $"{Math.Round(SwUtil.ToIn(w), 2)} x {Math.Round(SwUtil.ToIn(h), 2)}";
+            var unit = LengthUnit.ParseFor(units, drawingModel);
+            result.Units = unit.Name;
+            result.SheetSize = $"{unit.Report(w, 2)} x {unit.Report(h, 2)}";
 
             // Layout cells (fractions of the sheet), clear of a bottom-right title block.
             var front = (X: 0.20 * w, Y: 0.40 * h);
