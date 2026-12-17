@@ -71,3 +71,7 @@ claude mcp add SolidWorksMcp -s user -- "C:\Users\<you>\.claude\mcp\SolidWorksMc
 ```
 
 In Git Bash `$USERPROFILE` points at the Git install, so use the full path. If other Claude sessions have the server running, its DLLs are locked. In that case, publish to a staging folder, rename the locked files aside (`*.old-<stamp>`, deletable once those sessions restart), then copy the new files in.
+
+## License
+
+MIT. See [LICENSE](LICENSE). Tested only on SolidWorks 2018 (API version 26); other versions may need changes.
