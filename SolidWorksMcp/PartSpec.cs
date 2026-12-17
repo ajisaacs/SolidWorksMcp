@@ -79,3 +79,43 @@ public class PartOptions
     public string? Template { get; set; }
     public bool KeepOpen { get; set; }
 }
+
+// Inputs for create_formed_part: a formed profile (outside dimensions) extruded to a length.
+
+public class FormedBendSpec
+{
+    [Description("Bend angle in degrees: how far the next leg turns from straight (90 = square, 45 = a 135 degree included angle).")]
+    public double Angle { get; set; } = 90;
+
+    [Description("Which way the next leg turns, looking at the profile: \"left\" (counterclockwise) or \"right\".")]
+    public string Direction { get; set; } = "left";
+}
+
+public class FormedHoleSpec
+{
+    [Description("Leg number, 0-based in profile order.")]
+    public int Leg { get; set; }
+
+    [Description("Distance along the leg from its start (leg 0: its free end; later legs: the virtual sharp of the bend before it), on the dimensioned face.")]
+    public double X { get; set; }
+
+    [Description("Distance along the part's length from its starting edge.")]
+    public double Y { get; set; }
+
+    public double Diameter { get; set; }
+}
+
+public class FormedSlotSpec
+{
+    [Description("Leg number, 0-based in profile order.")]
+    public int Leg { get; set; }
+
+    [Description("First end-arc center: X along the leg, Y along the length (same as a hole).")]
+    public double X1 { get; set; }
+    public double Y1 { get; set; }
+    [Description("Second end-arc center.")]
+    public double X2 { get; set; }
+    public double Y2 { get; set; }
+    [Description("Slot width (= end arc diameter).")]
+    public double Width { get; set; }
+}

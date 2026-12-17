@@ -514,11 +514,10 @@ public class ModelTools
             }
 
             if (part.GetBodies2((int)swBodyType_e.swSolidBody, true) is object[] bodies && bodies.FirstOrDefault() is Body2 body
-                && body.GetBodyBox() is double[] box && box.Length >= 6)
+                && FlatExtents(body) is { } extents)
             {
-                var extents = new[] { box[3] - box[0], box[4] - box[1], box[5] - box[2] }.OrderByDescending(e => e).ToArray();
-                notes.Add("Flat size measured from the flattened body's axis-aligned box (no Bounding-Box sketch); may be oversize if the flat pattern sits at an angle.");
-                return (extents[0], extents[1]);
+                notes.Add("Flat size measured from the flattened body in its own plane (no Bounding-Box sketch): the smaller of the rectangle along its longest straight edge and the model-axis rectangle.");
+                return extents;
             }
 
             notes.Add("Could not measure the flat pattern.");
@@ -539,6 +538,82 @@ public class ModelTools
             }
             model.EditRebuild3();
         }
+    }
+
+    /// <summary>
+    /// Size of a flattened sheet metal body in its own plane: the flat can sit at any angle in the
+    /// model (it lies on the fixed face), so an axis-aligned box is no good. Measures along the
+    /// largest face's longest straight edge and square to it, using the body's extreme points.
+    /// </summary>
+    private static (double Length, double Width)? FlatExtents(Body2 body)
+    {
+        if (body.GetFaces() is not object[] faces)
+            return null;
+
+        Face2? sheet = null;
+        double bestArea = 0;
+        foreach (Face2 f in faces)
+        {
+            if (f.GetSurface() is Surface s && s.IsPlane() && f.GetArea() > bestArea)
+            {
+                bestArea = f.GetArea();
+                sheet = f;
+            }
+        }
+        if (sheet == null || ((Surface)sheet.GetSurface()).PlaneParams is not double[] plane)
+            return null;
+
+        var n = Unit(new[] { plane[0], plane[1], plane[2] });
+
+        // In-plane direction: the longest straight edge of the sheet face, else any direction in the plane.
+        double[]? u = null;
+        double longest = 0;
+        if (sheet.GetEdges() is object[] edges)
+        {
+            foreach (Edge e in edges)
+            {
+                if (e.GetCurve() is not Curve c || !c.IsLine()
+                    || e.GetStartVertex() is not Vertex v1 || e.GetEndVertex() is not Vertex v2)
+                    continue;
+                var a = (double[])v1.GetPoint();
+                var b = (double[])v2.GetPoint();
+                var d = new[] { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+                double len = Math.Sqrt(Dot(d, d));
+                if (len > longest)
+                {
+                    longest = len;
+                    u = Unit(d);
+                }
+            }
+        }
+        u ??= Unit(Math.Abs(n[2]) < 0.9 ? Cross(n, new[] { 0.0, 0, 1 }) : Cross(n, new[] { 1.0, 0, 0 }));
+        var v = Unit(Cross(n, u));
+
+        double Extent(double[] dir)
+        {
+            body.GetExtremePoint(dir[0], dir[1], dir[2], out double x1, out double y1, out double z1);
+            body.GetExtremePoint(-dir[0], -dir[1], -dir[2], out double x2, out double y2, out double z2);
+            return Math.Abs((x1 - x2) * dir[0] + (y1 - y2) * dir[1] + (z1 - z2) * dir[2]);
+        }
+
+        // Candidate frames: along the longest edge, and (when the flat lies in a model plane) the model
+        // axes in that plane. Keep the smaller rectangle: a blank rotated in its plane gets its edge
+        // frame, an irregular blank (cone sector, flange) keeps the axis frame.
+        var frames = new List<(double[] U, double[] V)> { (u, v) };
+        int axis = Array.FindIndex(n, c => Math.Abs(c) > 1 - 1e-9);
+        if (axis >= 0)
+        {
+            var a1 = new double[3]; a1[(axis + 1) % 3] = 1;
+            var a2 = new double[3]; a2[(axis + 2) % 3] = 1;
+            frames.Add((a1, a2));
+        }
+
+        var best = frames.Select(f => (A: Extent(f.U), B: Extent(f.V))).OrderBy(e => e.A * e.B).First();
+        return (Math.Max(best.A, best.B), Math.Min(best.A, best.B));
+
+        static double Dot(double[] a, double[] b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        static double[] Cross(double[] a, double[] b) => new[] { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+        static double[] Unit(double[] a) { double l = Math.Sqrt(Dot(a, a)); return new[] { a[0] / l, a[1] / l, a[2] / l }; }
     }
 
     private static readonly HashSet<string> SystemFolderTypes = new(StringComparer.OrdinalIgnoreCase)

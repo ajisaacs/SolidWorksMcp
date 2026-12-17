@@ -192,6 +192,41 @@ public class CreateTools
         }, geometry);
     }
 
+    [McpServerTool(Name = "create_formed_part"), Description(
+        "Creates a NEW formed sheet metal part (.SLDPRT) from its formed profile in OUTSIDE dimensions, like drawing an angle or " +
+        "channel by its outside sizes instead of working out the flat blank: legs (outside lengths to the virtual sharps), the bend " +
+        "between each pair of legs (angle from straight, left/right turn), and the length the profile runs. SolidWorks works out the " +
+        "flat pattern from thickness, bend radius and K-factor. E.g. a 2 x 2 x 4 angle: legs [2, 2], bends [{angle 90, direction left}], " +
+        "length 4; a 1.5 x 3 x 1.5 channel: legs [1.5, 3, 1.5], two left bends. Holes and slots go on a leg, positioned along the leg " +
+        "from its start and along the length, and are cut square to the leg. Saved to `path` (never overwrites). Returns the flat size.")]
+    public async Task<CreatePartResult> CreateFormedPart(
+        [Description("Full path for the new .SLDPRT. Must not exist yet.")] string path,
+        [Description("Material thickness, inches.")] double thickness,
+        [Description("Leg lengths in profile order, inches, to the virtual sharps (outside dimensions unless dimensionsTo = inside).")] List<double> legs,
+        [Description("Length the profile runs (extrude depth), inches.")] double length,
+        [Description("One bend between each pair of legs (legs.Count - 1). Default: all 90 degrees, left.")] List<FormedBendSpec>? bends = null,
+        [Description("\"outside\" (default) or \"inside\": which face the leg lengths measure, relative to the first bend.")] string dimensionsTo = "outside",
+        [Description("Holes on legs.")] List<FormedHoleSpec>? holes = null,
+        [Description("Straight slots on legs.")] List<FormedSlotSpec>? slots = null,
+        [Description("Inside bend radius, inches. Default = thickness.")] double? bendRadius = null,
+        [Description("K-factor. Default 0.5.")] double kFactor = 0.5,
+        string? material = null,
+        string? description = null,
+        Dictionary<string, string>? properties = null,
+        bool keepOpen = false,
+        string? template = null)
+    {
+        var options = Options(thickness, bendRadius, kFactor, material, description, properties, keepOpen, template);
+        var legList = legs ?? new List<double>();
+        var bendList = bends ?? Enumerable.Range(0, Math.Max(0, legList.Count - 1)).Select(_ => new FormedBendSpec()).ToList();
+        var to = dimensionsTo?.Trim().ToLowerInvariant();
+        if (to != "outside" && to != "inside")
+            return new CreatePartResult { Success = false, Error = "dimensionsTo must be \"outside\" or \"inside\"." };
+
+        return await CreateAsync(path, options, (sw, notes) => PartBuilder.BuildFormed(
+            sw, options, legList, bendList, length, to == "outside", holes ?? new(), slots ?? new(), notes), null);
+    }
+
     private static PartOptions Options(double thickness, double? bendRadius, double kFactor, string? material,
         string? description, Dictionary<string, string>? properties, bool keepOpen, string? template) => new()
     {
@@ -205,20 +240,29 @@ public class CreateTools
         Template = template
     };
 
-    private async Task<CreatePartResult> CreateAsync(
+    private Task<CreatePartResult> CreateAsync(
         string path,
         PartOptions options,
         Func<List<string>, (OutlineSpec? Outline, SectorSpec? Sector, List<HoleSpec> Holes, List<SlotSpec> Slots, List<BendSpec> Bends, (double, double)? Fixed)> describe,
+        Dictionary<string, double>? geometry) =>
+        CreateAsync(path, options, (sw, notes) =>
+        {
+            var shape = describe(notes);
+            return PartBuilder.Build(sw, options, shape.Outline, shape.Sector, shape.Holes, shape.Slots, shape.Bends, shape.Fixed, notes);
+        }, geometry);
+
+    private async Task<CreatePartResult> CreateAsync(
+        string path,
+        PartOptions options,
+        Func<SldWorks, List<string>, ModelDoc2> build,
         Dictionary<string, double>? geometry)
     {
         var notes = new List<string>();
         try
         {
             var fullPath = NewFilePath(path, ".sldprt");
-            var shape = describe(notes);
             var sw = await _session.GetSldWorksAsync();
-
-            var model = PartBuilder.Build(sw, options, shape.Outline, shape.Sector, shape.Holes, shape.Slots, shape.Bends, shape.Fixed, notes);
+            var model = build(sw, notes);
             var result = new CreatePartResult { Success = true, Path = fullPath, Geometry = geometry, Notes = notes };
 
             try

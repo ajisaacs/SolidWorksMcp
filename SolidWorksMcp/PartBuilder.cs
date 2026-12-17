@@ -37,16 +37,7 @@ public class PartBuilder
         if (options.Thickness <= 0)
             throw new ArgumentException("thickness must be > 0.");
 
-        var template = string.IsNullOrWhiteSpace(options.Template)
-            ? sw.GetUserPreferenceStringValue((int)swUserPreferenceStringValue_e.swDefaultTemplatePart)
-            : options.Template;
-
-        if (string.IsNullOrWhiteSpace(template) || !File.Exists(template))
-            throw new InvalidOperationException($"Part template not found: '{template}'. Pass template explicitly.");
-
-        var model = sw.NewDocument(template, 0, 0, 0) as ModelDoc2
-            ?? throw new InvalidOperationException($"SolidWorks could not create a part from {template}.");
-
+        var model = NewPart(sw, options);
         var builder = new PartBuilder(sw, model, notes);
         try
         {
@@ -69,6 +60,285 @@ public class PartBuilder
             try { sw.CloseDoc(model.GetTitle()); } catch { }
             throw;
         }
+    }
+
+    /// <summary>
+    /// Creates a formed part in a new, unsaved document: an open profile of legs (sketch lines on the
+    /// dimensioned faces, sharp corners at the virtual sharps) made into a Base-Flange of the given
+    /// length, then holes/slots cut normal to each leg. The caller saves it.
+    /// </summary>
+    public static ModelDoc2 BuildFormed(
+        SldWorks sw,
+        PartOptions options,
+        IReadOnlyList<double> legs,
+        IReadOnlyList<FormedBendSpec> bends,
+        double length,
+        bool dimensionsOutside,
+        IReadOnlyList<FormedHoleSpec> holes,
+        IReadOnlyList<FormedSlotSpec> slots,
+        List<string> notes)
+    {
+        if (options.Thickness <= 0)
+            throw new ArgumentException("thickness must be > 0.");
+        if (length <= 0)
+            throw new ArgumentException("length must be > 0.");
+        if (legs.Count < 1 || legs.Any(l => l <= 0))
+            throw new ArgumentException("legs needs at least one length, all > 0.");
+        if (bends.Count != legs.Count - 1)
+            throw new ArgumentException($"{legs.Count} legs need {legs.Count - 1} bends (one between each pair of legs).");
+        foreach (var b in bends)
+        {
+            if (b.Angle <= 0 || b.Angle >= 180)
+                throw new ArgumentException("Each bend angle must be between 0 and 180 degrees (90 = square).");
+            var d = b.Direction?.Trim().ToLowerInvariant();
+            if (d != "left" && d != "right")
+                throw new ArgumentException("Each bend direction must be \"left\" or \"right\".");
+        }
+        foreach (var h in holes)
+            if (h.Leg < 0 || h.Leg >= legs.Count) throw new ArgumentException($"Hole leg {h.Leg} does not exist (legs are 0 to {legs.Count - 1}).");
+        foreach (var s in slots)
+            if (s.Leg < 0 || s.Leg >= legs.Count) throw new ArgumentException($"Slot leg {s.Leg} does not exist (legs are 0 to {legs.Count - 1}).");
+
+        var profile = Profile.Compute(legs, bends);
+        if (bends.Select(b => b.Direction.Trim().ToLowerInvariant()).Distinct().Count() > 1)
+            notes.Add($"Bends turn both ways: legs are dimensioned to the {(dimensionsOutside ? "outside" : "inside")} of the FIRST bend, so for later bends that turn the other way they are to the opposite face.");
+
+        var model = NewPart(sw, options);
+        var builder = new PartBuilder(sw, model, notes);
+        try
+        {
+            builder.FormedBaseFlange(options, profile, length, dimensionsOutside);
+
+            for (int leg = 0; leg < legs.Count; leg++)
+            {
+                var legHoles = holes.Where(h => h.Leg == leg).ToList();
+                var legSlots = slots.Where(s => s.Leg == leg).ToList();
+                if (legHoles.Count + legSlots.Count > 0)
+                    builder.LegCut(profile, leg, length, legHoles, legSlots);
+            }
+
+            builder.ApplyProperties(options);
+            model.ForceRebuild3(false);
+            return model;
+        }
+        catch
+        {
+            try { sw.CloseDoc(model.GetTitle()); } catch { }
+            throw;
+        }
+    }
+
+    /// <summary>Profile polyline in inches on the Front Plane: Points[i]..Points[i+1] is leg i.</summary>
+    private sealed record Profile(List<(double X, double Y)> Points, double[] MaterialSideOfFirstBend)
+    {
+        public static Profile Compute(IReadOnlyList<double> legs, IReadOnlyList<FormedBendSpec> bends)
+        {
+            var pts = new List<(double X, double Y)> { (0, 0) };
+            double heading = 0;
+            for (int i = 0; i < legs.Count; i++)
+            {
+                var p = pts[^1];
+                pts.Add((p.X + legs[i] * Math.Cos(heading), p.Y + legs[i] * Math.Sin(heading)));
+                if (i < bends.Count)
+                    heading += Rad(bends[i].Angle) * (bends[i].Direction.Trim().ToLowerInvariant() == "left" ? 1 : -1);
+            }
+
+            // Inside of the first bend = the side the profile turns toward (left normal of leg 0 for a left turn).
+            bool firstLeft = bends.Count == 0 || bends[0].Direction.Trim().ToLowerInvariant() == "left";
+            return new Profile(pts, firstLeft ? new[] { 0.0, 1.0 } : new[] { 0.0, -1.0 });
+        }
+
+        public (double X, double Y) Dir(int leg)
+        {
+            var a = Points[leg]; var b = Points[leg + 1];
+            double len = Math.Sqrt((b.X - a.X) * (b.X - a.X) + (b.Y - a.Y) * (b.Y - a.Y));
+            return ((b.X - a.X) / len, (b.Y - a.Y) / len);
+        }
+    }
+
+    private double _zSign = 1;
+
+    private void FormedBaseFlange(PartOptions options, Profile profile, double length, bool dimensionsOutside)
+    {
+        var front = FirstPlane() ?? throw new InvalidOperationException("The part template has no reference plane to sketch on.");
+        _model.ClearSelection2(true);
+        front.Select2(false, 0);
+
+        var sm = _model.SketchManager;
+        sm.InsertSketch(true);
+        sm.AddToDB = true;
+        try
+        {
+            for (int i = 0; i + 1 < profile.Points.Count; i++)
+            {
+                var a = profile.Points[i]; var b = profile.Points[i + 1];
+                sm.CreateLine(In(a.X), In(a.Y), 0, In(b.X), In(b.Y), 0);
+            }
+        }
+        finally
+        {
+            sm.AddToDB = false;
+        }
+
+        var sketch = sm.ActiveSketch as Feature
+            ?? throw new InvalidOperationException("The profile sketch was not created.");
+        sm.InsertSketch(true);
+
+        var fm = _model.FeatureManager;
+        var cba = fm.CreateCustomBendAllowance();
+        cba.Type = (int)swBendAllowanceTypes_e.swBendAllowanceKFactor;
+        cba.KFactor = options.KFactor;
+
+        // Material goes on the inside of the first bend when legs are outside dimensions. Which way
+        // ThickenDir points depends on the sketch, so make it, check, and redo it reversed if wrong.
+        var side = profile.MaterialSideOfFirstBend;
+        if (!dimensionsOutside) side = new[] { -side[0], -side[1] };
+        var leg0 = profile.Points;
+        (double X, double Y) mid = ((leg0[0].X + leg0[1].X) / 2, (leg0[0].Y + leg0[1].Y) / 2);
+        var probe = new[] { In(mid.X + side[0] * options.Thickness), In(mid.Y + side[1] * options.Thickness) };
+
+        foreach (bool reverse in new[] { false, true })
+        {
+            _model.ClearSelection2(true);
+            sketch.Select2(false, 0);
+            var feature = fm.InsertSheetMetalBaseFlange2(
+                In(options.Thickness), reverse, In(options.BendRadius > 0 ? options.BendRadius : options.Thickness),
+                In(length), 0, false, (int)swEndConditions_e.swEndCondBlind, 0, 0, cba,
+                false, (int)swSheetMetalReliefTypes_e.swSheetMetalReliefRectangular, 0, 0, 0.5, true,
+                false, false, false);
+
+            if (feature == null)
+                throw new InvalidOperationException("SolidWorks could not make the formed base flange. Check that legs are long enough for the bend radius and thickness.");
+
+            var box = BodyBox();
+            _zSign = box[5] > 1e-9 ? 1 : -1;
+
+            if (HasPlanarFaceThrough(new[] { probe[0], probe[1], _zSign * In(length) / 2 }, new[] { side[0], side[1], 0.0 }))
+                return;
+
+            _model.EditUndo2(1);
+        }
+
+        _notes.Add("Could not confirm which side of the profile the material is on; check that the legs measure as intended.");
+        _model.ClearSelection2(true);
+        sketch.Select2(false, 0);
+        fm.InsertSheetMetalBaseFlange2(
+            In(options.Thickness), false, In(options.BendRadius > 0 ? options.BendRadius : options.Thickness),
+            In(length), 0, false, (int)swEndConditions_e.swEndCondBlind, 0, 0, cba,
+            false, (int)swSheetMetalReliefTypes_e.swSheetMetalReliefRectangular, 0, 0, 0.5, true,
+            false, false, false);
+    }
+
+    /// <summary>
+    /// True when the body has a planar face through <paramref name="pt"/> (meters) whose normal is
+    /// <paramref name="normal"/> (either sense): the far face of leg 0, if the material is on that side.
+    /// </summary>
+    private bool HasPlanarFaceThrough(double[] pt, double[] normal)
+    {
+        if (_model is not PartDoc part
+            || part.GetBodies2((int)swBodyType_e.swSolidBody, true) is not object[] bodies
+            || bodies.FirstOrDefault() is not Body2 body
+            || body.GetFaces() is not object[] faces)
+            return false;
+
+        foreach (Face2 face in faces)
+        {
+            if (face.GetSurface() is not Surface s || !s.IsPlane())
+                continue;
+            var p = (double[])s.PlaneParams; // normal xyz, root point xyz
+            double dot = p[0] * normal[0] + p[1] * normal[1] + p[2] * normal[2];
+            double dist = (pt[0] - p[3]) * p[0] + (pt[1] - p[4]) * p[1] + (pt[2] - p[5]) * p[2];
+            if (Math.Abs(Math.Abs(dot) - 1) < 1e-6 && Math.Abs(dist) < 1e-7)
+                return true;
+        }
+        return false;
+    }
+
+    private void LegCut(Profile profile, int leg, double length,
+        IReadOnlyList<FormedHoleSpec> holes, IReadOnlyList<FormedSlotSpec> slots)
+    {
+        var start = profile.Points[leg];
+        var u = profile.Dir(leg);
+        (double X, double Y, double Z) Model(double along, double across) =>
+            (In(start.X + u.X * along), In(start.Y + u.Y * along), _zSign * In(across));
+
+        // Sketch on the dimensioned face: the one containing the profile line of this leg.
+        var end = profile.Points[leg + 1];
+        double legLen = Math.Sqrt((end.X - start.X) * (end.X - start.X) + (end.Y - start.Y) * (end.Y - start.Y));
+        var pick = Model(legLen / 2, length / 2);
+        var before = Volume();
+
+        _model.ClearSelection2(true);
+        if (!_model.Extension.SelectByID2("", "FACE", pick.X, pick.Y, pick.Z, false, 0, null, 0))
+            throw new InvalidOperationException($"Leg {leg}: could not find its face to sketch holes on.");
+
+        var sm = _model.SketchManager;
+        sm.InsertSketch(true);
+        sm.AddToDB = true;
+        try
+        {
+            foreach (var h in holes)
+            {
+                if (h.Diameter <= 0) throw new ArgumentException($"Leg {leg} hole at ({h.X}, {h.Y}) needs a diameter > 0.");
+                var m = Model(h.X, h.Y);
+                var c = ToSketch(m.X, m.Y, m.Z);
+                sm.CreateCircleByRadius(c.X, c.Y, 0, In(h.Diameter / 2));
+            }
+            foreach (var s in slots)
+            {
+                var m1 = Model(s.X1, s.Y1); var m2 = Model(s.X2, s.Y2);
+                var c1 = ToSketch(m1.X, m1.Y, m1.Z); var c2 = ToSketch(m2.X, m2.Y, m2.Z);
+                DrawSlot(new SlotSpec { X1 = ToIn(c1.X), Y1 = ToIn(c1.Y), X2 = ToIn(c2.X), Y2 = ToIn(c2.Y), Width = s.Width });
+            }
+        }
+        finally
+        {
+            sm.AddToDB = false;
+        }
+
+        var sketch = sm.ActiveSketch as Feature
+            ?? throw new InvalidOperationException($"Leg {leg}: hole sketch was not created.");
+        sm.InsertSketch(true);
+
+        // Cut "up to next" so a hole in one flange of a channel doesn't also go through the other one.
+        foreach (bool dir in new[] { false, true })
+        {
+            _model.ClearSelection2(true);
+            sketch.Select2(false, 0);
+            var cut = _model.FeatureManager.FeatureCut4(true, false, dir,
+                (int)swEndConditions_e.swEndCondUpToNext, 0, 0.01, 0.01,
+                false, false, false, false, 0, 0, false, false, false, false,
+                true, true, true, true, false, false, 0, 0, false, false);
+            if (cut != null && Volume() < before - 1e-12)
+                return;
+            if (cut != null)
+                _model.EditUndo2(1);
+        }
+
+        throw new InvalidOperationException($"Leg {leg}: the holes/slots did not cut the part. Check they lie within the leg's flat area.");
+    }
+
+    private double Volume()
+    {
+        if (_model is PartDoc part
+            && part.GetBodies2((int)swBodyType_e.swSolidBody, true) is object[] bodies
+            && bodies.FirstOrDefault() is Body2 body
+            && body.GetMassProperties(1.0) is double[] mp && mp.Length > 3)
+            return mp[3];
+        return 0;
+    }
+
+    private static ModelDoc2 NewPart(SldWorks sw, PartOptions options)
+    {
+        var template = string.IsNullOrWhiteSpace(options.Template)
+            ? sw.GetUserPreferenceStringValue((int)swUserPreferenceStringValue_e.swDefaultTemplatePart)
+            : options.Template;
+
+        if (string.IsNullOrWhiteSpace(template) || !File.Exists(template))
+            throw new InvalidOperationException($"Part template not found: '{template}'. Pass template explicitly.");
+
+        return sw.NewDocument(template, 0, 0, 0) as ModelDoc2
+            ?? throw new InvalidOperationException($"SolidWorks could not create a part from {template}.");
     }
 
     private void BaseFlange(PartOptions options, OutlineSpec? outline, SectorSpec? sector,

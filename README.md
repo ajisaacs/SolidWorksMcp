@@ -41,6 +41,7 @@ The read tools take an optional `path` of an already-open document, else the act
 | Tool | Purpose |
 |------|---------|
 | `create_sheet_metal_part` | New part from a flat blank: rectangle (optional corner radius), circle or polygon outline; round holes; straight slots; sketched bends |
+| `create_formed_part` | New formed part from its profile in outside (or inside) dimensions: leg lengths to the virtual sharps, bend angle and turn direction between legs, and length; holes and slots placed on a leg. SolidWorks develops the flat |
 | `create_flange` | New flat ring/flange: OD, optional ID, holes or radial/tangential slots on a bolt circle |
 | `create_cone_flat` | New flat pattern (annular sector) for a cone frustum from large/small diameter and height (`inside`/`outside`/`mean` diameters, optional split into equal pieces) |
 | `create_drawing` | New `.SLDDRW` from the default drawing template: front/top/right/iso views plus a flat-pattern view with bend notes, at a standard scale that fits; optional model dimensions |
@@ -53,12 +54,28 @@ New parts use SolidWorks' default part template, unless a different template is 
 
 Each bend is a Sketched Bend whose line is the **bend centerline in the flat pattern**. The region containing the fixed point stays put (default: the outline center; override with `fixedX`/`fixedY`). A bend line has to border that fixed region, which covers L, U and Z brackets with the middle fixed. Bends that chain off an already-bent flange are not supported. `direction` is `up` (toward +Z, the side the blank is sketched from) or `down`. The tool checks the direction from the body's bounding box and redoes the bend flipped if it went the wrong way. The flat-pattern drawing view may label a bend "DOWN" when it shows the blank from the other side.
 
+#### Formed profiles
+
+`create_formed_part` draws the profile the way you'd dimension it on a print, e.g. a 2 x 2 x 4 angle is legs `[2, 2]`, one 90 degree bend, length 4. The profile is an open sketch on the Front Plane: leg 0 starts at the origin heading +X. Each bend turns the next leg `left` (counterclockwise) or `right` by its angle from straight, so 90 is square and 45 gives a 135 degree included angle. The sketch lines are the dimensioned faces, with sharp corners at the virtual sharps. The Base-Flange puts the material on the inside of the first bend, or the outside with `dimensionsTo: "inside"`. In a Z, where the bends turn both ways, the later legs end up dimensioned to the other face; the tool says so in its notes.
+
+Holes and slots are positioned on a leg: `x` along the leg from its start (leg 0: its free end; later legs: the virtual sharp of the bend before it) and `y` along the length from the sketch plane. They are cut square to the leg, up to the next face, so a hole in one flange of a channel doesn't also go through the other flange.
+
+Tested on SolidWorks 2018:
+- A 2 x 2 x 4 angle (0.1196 thick, R 0.125, K 0.5) measures exactly 2.000 x 2.000 over the outside, with a 3.8011 flat.
+- A 1.5 x 3 x 1.5 channel's flange hole and web slot land at the hand-calculated positions in the exported flat.
+- A 45 degree angle develops to 3.9425.
+
+#### Flat size
+
+`get_sheet_metal_info` and the create tools report the flat size from the cut list's Bounding-Box sketch when there is one. Otherwise they measure the flattened body in its own plane: SolidWorks lays the flat on the fixed face, which can sit at any angle in the model (on the 45 degree leg of an angle, for example). The measure takes the smaller of two rectangles: one along the largest face's longest straight edge, and one along the model axes when the flat lies in a model plane.
+
 #### SolidWorks 2018 API notes (found by testing)
 
 - `InsertSheetMetal3dBend` (Sketched Bend) needs the bend-line sketch and the fixed face selected, plus a **non-null** `CustomBendAllowance`. With a null allowance it just returns null.
 - Its position argument is not `swFlangePositionTypes_e`. Measured from exported flats: `0` = bend centerline, `1` = outside mold line, `2` = material inside, `3` = material outside, `4`/`5` fail.
 - In a sheet metal part new features go above Flat-Pattern, so "last feature in the tree" is the flat pattern. Take a new sketch from `SketchManager.ActiveSketch` while it is still active.
 - `SetBendState` doesn't flatten a part saved in the Sharps state. Unsuppressing the Flat-Pattern feature does.
+- `InsertSheetMetalBaseFlange2` takes an open profile too (formed part). Its ThickenDir flag says which side of the sketch the material goes, but which way that is depends on the sketch, so the tool makes it, checks for the far face of leg 0, and redoes it reversed if needed.
 - Drawings: SolidWorks auto-scales the sheet when the first view is placed, so set the scale afterwards. `Sheet.SetScale` does not stick on the shop template; `Sheet.SetProperties2` does.
 
 ## Build and publish
